@@ -282,8 +282,9 @@ def test_rf_bypass_ff_rate_with_last_month_fallback(tmp_path: Path) -> None:
         }
     ).cast({"datadate": pl.Date})
 
-    out = add_rf_and_exchange_data_to_temporary_sf(paths, "m", temp_sf, bypass_crsp=True)
-    out = out.sort("datadate")
+    # gen_temporary_sf hands over a LazyFrame; joining eager frames onto it fails.
+    out = add_rf_and_exchange_data_to_temporary_sf(paths, "m", temp_sf.lazy(), bypass_crsp=True)
+    out = out.collect().sort("datadate")
 
     assert "t30ret" not in out.columns
     assert out["ret_exc"].to_list() == pytest.approx([0.05 - 0.001, 0.05 - 0.002])

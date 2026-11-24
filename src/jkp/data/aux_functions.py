@@ -3729,11 +3729,11 @@ def add_rf_and_exchange_data_to_temporary_sf(
         __exchanges = comp_exchanges(paths)
         temp_sf = (
             temp_sf.with_columns(merge_aux=gen_MMYY_column("datadate"))
-            .join(ff_factors_monthly, how="left", on="merge_aux")
+            .join(ff_factors_monthly.lazy(), how="left", on="merge_aux")
             .with_columns(ret_exc=col("ret") - pl.coalesce(["rf", pl.lit(last_rf)]) / scale)
             .drop(["merge_aux", "rf"])
             .with_columns(col("exchg").cast(pl.Int64))
-            .join(__exchanges, how="left", on=["exchg"])
+            .join(__exchanges.lazy(), how="left", on=["exchg"])
         )
         return temp_sf
 
