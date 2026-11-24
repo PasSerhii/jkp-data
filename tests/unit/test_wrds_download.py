@@ -220,6 +220,35 @@ class TestDownloadRawDataTablesBranching:
         assert attach_count == 1, f"Expected 1 ATTACH, got {attach_count}"
         assert detach_count == 1, f"Expected 1 DETACH, got {detach_count}"
 
+    @pytest.mark.parametrize("password", ["hunter2secret", None])
+    def test_password_reaches_libpq_through_pgpassword_only(
+        self, mock_duckdb, test_paths, monkeypatch, password
+    ):
+        """The WRDS conninfo never carries the password: PGPASSWORD holds it while the
+        download runs and is removed afterwards. None (~/.pgpass) leaves it unset."""
+        import os
+
+        from jkp.data.aux_functions import download_raw_data_tables
+
+        _, mock_conn = mock_duckdb
+        monkeypatch.delenv("PGPASSWORD", raising=False)
+        attached: list[tuple[str, str | None]] = []
+        result = mock_conn.execute.return_value
+
+        def execute(sql, *args, **kwargs):
+            if isinstance(sql, str) and sql.startswith("ATTACH"):
+                attached.append((sql, os.environ.get("PGPASSWORD")))
+            return result
+
+        mock_conn.execute.side_effect = execute
+
+        download_raw_data_tables(test_paths, "user", password, persistent_connection=True)
+
+        assert attached
+        assert all("hunter2secret" not in sql for sql, _ in attached)
+        assert all(env == password for _, env in attached)
+        assert "PGPASSWORD" not in os.environ
+
     def test_connection_closed_after_download(self, mock_duckdb, test_paths):
         """Connection should be closed after download completes."""
         from jkp.data.aux_functions import download_raw_data_tables

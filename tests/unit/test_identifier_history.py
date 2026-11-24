@@ -48,7 +48,8 @@ def test_vendor_dates_replace_capture_dates_and_use_actual_observation_day():
             "date": [date(2026, 8, 17), date(2026, 8, 18), date(2026, 8, 31)],
         }
     )
-    assert _resolve_identifiers_asof(fixed.lazy(), keys.lazy(), "date").collect()[
+    # the result is joined back on its keys, so its row order is not part of the contract
+    assert _resolve_identifiers_asof(fixed.lazy(), keys.lazy(), "date").collect().sort("date")[
         "cusip"
     ].to_list() == ["OLD", "NEW", "NEW"]
     assert_frame_equal(fixed, reconcile_identifier_history(wrds, fixed, now, TODAY))

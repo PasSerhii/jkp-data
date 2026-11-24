@@ -83,6 +83,12 @@ MAX_DAILY_COMPUSTAT_DOWNLOAD_WORKERS = 8
 # restore fully sequential execution.
 ROLLING_DAILY_WORKERS = 2
 
+# Longest gap, in days, between two reports on one fiscal calendar before the
+# calendar's run restarts, used by `one_row_per_date` to choose between two
+# calendars on one date. Consecutive quarters are 89-92 days apart, semiannual
+# reports or one missing quarter 181-184, and two missing quarters 273-276.
+CALENDAR_RUN_MAX_GAP_DAYS = 200
+
 # CRSP MSF / DSF row filters: 1 keeps the row, 0 drops it.
 MAIN_FILTERS = {
     "primary_sec": 1,
@@ -90,12 +96,6 @@ MAIN_FILTERS = {
     "obs_main": 1,
     "exch_main": 1,
 }
-
-# Number of per-characteristic lazy pipelines collected concurrently per
-# chunk in `portfolios()`' chunked `collect_all` logic (bounds peak memory
-# of sort buffers / join hash tables when running over hundreds of
-# characteristics).
-COLLECT_CHUNK_SIZE = 16
 
 # Number of portfolios characteristics are sorted into (e.g. 3 -> tertiles).
 PORTFOLIO_PFS = 3
@@ -120,8 +120,24 @@ REGIONAL_COUNTRIES_MIN = 3
 # inflation / hyperinflation regimes that distort returns).
 REGIONAL_COUNTRY_EXCL = ("ZWE", "VEN")
 
-# Canonical list of stock characteristics that `portfolios()` constructs
-# breakpoints / portfolio sorts / HML-LMS factors for. Production default;
+# Themes version that keeps the old `cmp` file: the unsigned characteristics-managed
+# portfolios (#297). Every other version writes `lms_cmp_{n}`, signed as `lms` signs `hml`.
+UNSIGNED_CMP_VERSION = "v0"
+# That version's file keeps its layout from before #323: US rows, five size groups.
+UNSIGNED_CMP_SIZE_GROUPS = 5
+
+# Size groupings of the characteristics-managed portfolios (#323), one file each:
+# everything (`all`), `big` and `small`, or the five groups of `size_grp`.
+CMP_SIZE_GROUPS = (1, 2, 5)
+
+# A characteristics-managed group has a row only if the sample standard deviation of its
+# characteristic is above this. Below it, the ranks would mostly order rounding noise. The value
+# is our choice (#324), it is absolute, and it applies to every characteristic.
+CMP_MIN_STD = 1e-10
+
+# The 153 characteristics of JKP (2023) (themes v0), sorted first. `jkp portfolio`
+# also sorts every other characteristic in a released themes version, and the
+# themes files decide which factors are signed. Production default;
 # tests override via `monkeypatch.setattr(..., PORTFOLIO_CHARS, ...)`.
 PORTFOLIO_CHARS = [
     "age",
@@ -279,6 +295,12 @@ PORTFOLIO_CHARS = [
     "zero_trades_252d",
 ]
 
+# zero_trades truncates daily turnover to a multiple of 1/2**64 and sums it as Int128, so the
+# sum is exact and the same in any row order, and stocks with the same daily turnovers tie on
+# the turnover rank. A 252-day sum overflows only above 3.6e16 per day; the largest daily
+# turnover on the 2026-11 data is 1e8.
+DAILY_TURNOVER_FIXED_POINT_SCALE = 2.0**64
+
 # (window_suffix, min_obs, variables) triples driving roll_apply_daily.
 # min_obs is the per-group minimum observation count for each window.
 # Variables can repeat across windows (e.g. zero_trades runs at 21d/126d/252d).
@@ -289,6 +311,28 @@ ROLLING_DAILY_SPECS: list[tuple[str, int, list[str]]] = [
     ("_1260d", 750, ["mktcorr"]),
 ]
 
+# Floor on the standard deviation of raw USD `ret` over a rolling window. At or
+# below it the window counts as constant and the return-based statistics
+# (betas, residual vols and skews, correlations, residual momentum) are null.
+# Our choice (#338): on the 2026-11 data, 1e-6 nulls no daily window beyond the
+# exact-constant / 90%-zero rule and only the 11 residual-momentum windows per
+# horizon whose returns vary by about 1e-9.
+RET_MIN_STD = 1e-6
+
+# Floor on the standard deviation of lagged NI/AT, the regressor of earnings
+# persistence. At or below it `ni_ar1` and `ni_ivol` are null. Our choice (#338):
+# on the 2026-11 data the windows below it vary by at most 3e-8 and give
+# slopes near 4e5; the next windows vary by 3e-6 or more.
+NI_AT_MIN_STD = 1e-6
+
+# Floor on the standard deviation of the residuals that residual momentum scores.
+# At or below it `resff3_12_1` and `resff3_6_1` are null: mean / std would divide
+# by almost zero, so the score would be a wrong value set by how close the scored
+# residuals happen to be (one stock with two residuals 1e-7 apart scored 585,175).
+# Our choice (#347): on the 2026-11 data it nulls 2 `resff3_6_1` windows, neither
+# in the published characteristics; 1e-5 would null 9 published stock-months.
+RES_MOM_MIN_STD = 1e-6
+
 PORTFOLIO_SETTINGS = {
     "end_date": END_DATE,
     "pfs": PORTFOLIO_PFS,
@@ -296,8 +340,7 @@ PORTFOLIO_SETTINGS = {
     "wins_ret": True,
     "bps": "non_mc",
     "bp_min_n": PORTFOLIO_BP_MIN_N,
-    "cmp": {"us": True, "int": False},
-    "signals": {"us": False, "int": False, "standardize": True, "weight": "vw_cap"},
+    "cmp": {"us": True, "int": True},
     "regional_pfs": {
         "country_excl": list(REGIONAL_COUNTRY_EXCL),
         "country_weights": "market_cap",

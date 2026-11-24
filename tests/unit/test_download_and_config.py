@@ -21,7 +21,6 @@ import pytest
 
 from jkp.data.config import (
     ACCOUNTING_START_DATE,
-    COLLECT_CHUNK_SIZE,
     END_DATE,
     MAIN_FILTERS,
     PORTFOLIO_BP_MIN_N,
@@ -118,12 +117,6 @@ class TestConfig:
 
         assert result["datadate"].to_list() == [date(1949, 12, 31)]
 
-    def test_collect_chunk_size_is_positive_int(self):
-        """COLLECT_CHUNK_SIZE must be a positive int (used as a slice step)."""
-        assert isinstance(COLLECT_CHUNK_SIZE, int) and COLLECT_CHUNK_SIZE > 0, (
-            f"COLLECT_CHUNK_SIZE should be a positive int, got {COLLECT_CHUNK_SIZE!r}"
-        )
-
     def test_portfolio_pfs_value(self):
         """PORTFOLIO_PFS pins the portfolio sort count (tertiles by default)."""
         assert PORTFOLIO_PFS == 3, f"PORTFOLIO_PFS expected 3, got {PORTFOLIO_PFS}"
@@ -191,7 +184,6 @@ class TestConfig:
             "bps",
             "bp_min_n",
             "cmp",
-            "signals",
             "regional_pfs",
             "daily_pf",
             "ind_pf",
@@ -201,9 +193,8 @@ class TestConfig:
         assert not missing, f"PORTFOLIO_SETTINGS missing keys: {sorted(missing)}"
 
     def test_portfolio_settings_nested_keys(self):
-        """Nested `cmp`/`signals`/`regional_pfs` blocks must keep their schema."""
+        """Nested `cmp`/`regional_pfs` blocks must keep their schema."""
         assert set(PORTFOLIO_SETTINGS["cmp"]) == {"us", "int"}
-        assert set(PORTFOLIO_SETTINGS["signals"]) == {"us", "int", "standardize", "weight"}
         assert set(PORTFOLIO_SETTINGS["regional_pfs"]) == {
             "country_excl",
             "country_weights",

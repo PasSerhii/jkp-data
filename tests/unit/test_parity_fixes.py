@@ -3,7 +3,7 @@
 import json
 from datetime import date
 
-import ibis
+import duckdb
 import polars as pl
 import pytest
 
@@ -39,17 +39,15 @@ def test_exchange_is_resolved_from_history_for_observation_date(tmp_path) -> Non
         }
     ).write_parquet(history_path)
 
-    con = ibis.duckdb.connect()
+    con = duckdb.connect()
     _register_historical_exchange_view(
         con,
         view_name="prices",
         source_path=source_path,
         history_path=history_path,
     )
-    result = pl.from_arrow(
-        con.raw_sql("SELECT datadate, exchg FROM prices ORDER BY datadate").arrow()
-    )
-    con.disconnect()
+    result = con.execute("SELECT datadate, exchg FROM prices ORDER BY datadate").pl()
+    con.close()
 
     assert result["exchg"].to_list() == [12, 19]
 
@@ -222,7 +220,7 @@ def test_accounting_expansion_uses_plain_four_month_lag(test_paths, monkeypatch)
     """
 
     def fake_persistence(paths, data_path, n_years, n_min):
-        pl.DataFrame(
+        return pl.DataFrame(
             schema={
                 "gvkey": pl.Utf8,
                 "curcd": pl.Utf8,
@@ -230,7 +228,7 @@ def test_accounting_expansion_uses_plain_four_month_lag(test_paths, monkeypatch)
                 "ni_ar1": pl.Float64,
                 "ni_ivol": pl.Float64,
             }
-        ).write_parquet(paths.interim_dir / "ni_ar_res.parquet")
+        )
 
     monkeypatch.setattr(aux, "compute_earnings_persistence", fake_persistence)
 

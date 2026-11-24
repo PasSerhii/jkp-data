@@ -11,14 +11,19 @@ from __future__ import annotations
 import polars as pl
 import pytest
 
-from jkp.data.aux_functions import cumulate_4q, quarterize, resolve_dual_package_rows
+from jkp.data.aux_functions import cumulate_4q, prefer_global, quarterize
 
 pytestmark = pytest.mark.unit
 
 
 def _frame(rows: list[dict]) -> pl.DataFrame:
     base = {"gvkey": "013312", "fyr": 6, "fyearq": 2026, "curcdq": "USD", "source": "GLOBAL"}
-    return pl.DataFrame([{**base, **row} for row in rows]).sort(["gvkey", "fyr", "fyearq", "fqtr"])
+    return (
+        pl.DataFrame([{**base, **row} for row in rows])
+        # quarterize keeps the earliest datadate per fiscal quarter; one quarter-end each here
+        .with_columns(datadate=pl.date(pl.col("fyearq"), pl.col("fqtr") * 3, 1))
+        .sort(["gvkey", "fyr", "fyearq", "fqtr"])
+    )
 
 
 def _sale(df: pl.DataFrame) -> list[float | None]:
@@ -121,8 +126,11 @@ def test_global_preference_then_quarterization_preserves_semiannual_total() -> N
         rows.append({"fqtr": fqtr, "saley": saley, "capxy": None})
     for fqtr, saley in ((1, None), (2, 27902.0), (3, None), (4, 59274.0)):
         rows.append({"fqtr": fqtr, "source": "NA", "saley": saley, "capxy": 1000.0})
-    selected = resolve_dual_package_rows(
-        _frame(rows).lazy(), key_cols=["gvkey", "fyr", "fyearq", "fqtr"]
+    frame = _frame(rows).lazy()
+    selected = prefer_global(
+        frame.filter(pl.col("source") == "GLOBAL"),
+        frame.filter(pl.col("source") == "NA"),
+        ["gvkey", "fyr", "fyearq", "fqtr"],
     )
     quarters = quarterize(selected, ["saley"]).collect().rename({"saley_q": "saleq"})
     assert quarters["source"].to_list() == ["GLOBAL"] * 4

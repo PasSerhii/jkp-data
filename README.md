@@ -158,6 +158,20 @@ are excluded from the image and Docker build context.
   jkp portfolio data/ --output-format csv
   ```
 
+- `jkp portfolio` writes the signed factors and theme portfolios of the current themes version, v1.0, to `portfolios/themes/v1.0/`. Other versions are built only when you name them.
+
+  To build v0, the 13 themes and 153 factors of Jensen, Kelly and Pedersen (2023), run this after `jkp portfolio`:
+  ```sh
+  jkp themes data/ --version v0
+  ```
+  The output goes to `portfolios/themes/v0/`. It uses the saved factor returns, so nothing is sorted again. Rerunning `jkp portfolio` replaces only the v1.0 folder, so run this command again afterwards or `themes/v0/` stays on the old data.
+
+  To rebuild v1.0, run `jkp themes data/`. To build an edited copy of `src/jkp/data/resources/themes/themes.csv`, run:
+  ```sh
+  jkp themes data/ --file my_themes.csv
+  ```
+  The output goes to `portfolios/themes/my_themes/`.
+
 - By default, the data ends on the final calendar day of the previous month,
   calculated when the process starts. Use `--end-date YYYY-MM-DD` to reproduce
   a deliberate historical cutoff.
@@ -191,6 +205,6 @@ are excluded from the image and Docker build context.
 
 Code in this repository is released under the [MIT License](LICENSE).
 
-Data distributed in this repository is licensed under [Creative Commons Attribution-NonCommercial 4.0 (CC BY-NC 4.0)](DATA_LICENSE).
+Data distributed in this repository is licensed under [Creative Commons Attribution-NonCommercial 4.0 (CC BY-NC 4.0)](DATA_LICENSE), except the third-party reference files listed in [`src/jkp/data/resources/README.md`](src/jkp/data/resources/README.md), which remain under their sources' terms.
 
 See [LICENSE](LICENSE) and [DATA_LICENSE](DATA_LICENSE) for details.

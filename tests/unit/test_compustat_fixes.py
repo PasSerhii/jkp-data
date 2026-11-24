@@ -12,7 +12,7 @@ from __future__ import annotations
 from calendar import monthrange
 from datetime import date, timedelta
 
-import ibis
+import duckdb
 import polars as pl
 import pytest
 
@@ -841,11 +841,11 @@ def test_share_fallback_keeps_compustat_factors(test_paths) -> None:
         test_paths.raw_tables_dir / "comp_secm.parquet"
     )
     _write_split_events(test_paths, [("040116", "01", EX, 0.01)])
-    con = ibis.duckdb.connect()
+    con = duckdb.connect()
 
     register_security_ajex_at_report(con, test_paths)
 
-    ajex = dict(con.raw_sql("SELECT rep_eom, ajex_sec FROM __sec_ajex_rep").fetchall())
+    ajex = dict(con.execute("SELECT rep_eom, ajex_sec FROM __sec_ajex_rep").fetchall())
     assert list(ajex.values()) == pytest.approx([1.6e-7] * len(MONTHS))
 
 

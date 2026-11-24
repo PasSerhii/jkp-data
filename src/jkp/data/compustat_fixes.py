@@ -37,7 +37,6 @@ from .paths import DataPaths
 
 if TYPE_CHECKING:
     import duckdb
-    from ibis.backends.duckdb import Backend
 
 SECURITY_AJEX_VIEW = "__sec_ajex_rep"
 DAILY_AJEX_EOM_VIEW = "__secd_ajex_eom"
@@ -69,7 +68,7 @@ def _sql_path(value: Path | str) -> str:
 
 
 def register_security_ajex_at_report(
-    con: Backend, paths: DataPaths, *, daily: bool = False
+    con: duckdb.DuckDBPyConnection, paths: DataPaths, *, daily: bool = False
 ) -> None:
     """
     Description:
@@ -101,7 +100,7 @@ def register_security_ajex_at_report(
     """
     source = paths.raw_table_source("comp.secm")
     if isinstance(source, Path) and not source.exists():
-        con.raw_sql(f"""
+        con.execute(f"""
         CREATE OR REPLACE VIEW {SECURITY_AJEX_VIEW} AS
             SELECT NULL::VARCHAR AS gvkey, NULL::VARCHAR AS iid,
                    NULL::DATE AS rep_eom, NULL::DOUBLE AS ajex_sec
@@ -109,7 +108,7 @@ def register_security_ajex_at_report(
         """)
     else:
         sql_source = str(source).replace("\\", "/").replace("'", "''")
-        con.raw_sql(f"""
+        con.execute(f"""
         CREATE OR REPLACE VIEW {SECURITY_AJEX_VIEW} AS
             SELECT gvkey, iid, last_day(datadate) AS rep_eom, CAST(ajexm AS DOUBLE) AS ajex_sec
             FROM read_parquet('{sql_source}')
@@ -119,7 +118,7 @@ def register_security_ajex_at_report(
             ) = 1;
         """)
     if daily:
-        con.raw_sql(f"""
+        con.execute(f"""
         CREATE OR REPLACE VIEW {DAILY_AJEX_EOM_VIEW} AS
             SELECT gvkey, iid, last_day(datadate) AS eom,
                    arg_max(CAST(ajexdi AS DOUBLE), datadate) AS ajex_eom
@@ -288,7 +287,7 @@ def download_split_events_attached(
 
 
 def restore_missed_splits(
-    con: Backend, paths: DataPaths, view_name: str, source_path: Path | str
+    con: duckdb.DuckDBPyConnection, paths: DataPaths, view_name: str, source_path: Path | str
 ) -> None:
     """
     Description:
@@ -320,7 +319,7 @@ def restore_missed_splits(
     """
     if _split_events(paths) is not None:
         restored = _restored_source(con, paths, view_name, source_path)
-        con.raw_sql(f"CREATE OR REPLACE VIEW {view_name}_current AS {restored};")
+        con.execute(f"CREATE OR REPLACE VIEW {view_name}_current AS {restored};")
 
 
 def _split_events(paths: DataPaths) -> Path | None:
@@ -329,7 +328,7 @@ def _split_events(paths: DataPaths) -> Path | None:
 
 
 def _restored_source(
-    con: Backend, paths: DataPaths, view_name: str, source_path: Path | str
+    con: duckdb.DuckDBPyConnection, paths: DataPaths, view_name: str, source_path: Path | str
 ) -> str:
     """SELECT over a daily price file with its missed splits restored in ``trfd``."""
     events = _split_events(paths)
@@ -349,7 +348,9 @@ def _restored_source(
     """
 
 
-def _missed_split_table(con: Backend, events: Path, view_name: str, source: str) -> str:
+def _missed_split_table(
+    con: duckdb.DuckDBPyConnection, events: Path, view_name: str, source: str
+) -> str:
     """
     Description:
         Find the splits a daily Compustat price file's adjustment factor misses, and the
@@ -416,7 +417,7 @@ def _missed_split_table(con: Backend, events: Path, view_name: str, source: str)
     qunit = f"CAST(s.{quote_unit} AS DOUBLE)" if quote_unit else "1"
     reach = SPLIT_WINDOW_DAYS + SPLIT_MAX_GAP_DAYS
     bridge_reach = SPLIT_BRIDGE_DAYS + SPLIT_MAX_GAP_DAYS
-    con.raw_sql(f"""
+    con.execute(f"""
     CREATE TABLE IF NOT EXISTS {table} AS
     WITH all_events AS (
         SELECT gvkey, iid, CAST(exdate AS DATE) AS exdate, CAST(rate AS DOUBLE) AS rate

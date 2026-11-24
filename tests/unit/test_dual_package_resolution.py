@@ -8,7 +8,7 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
-from jkp.data.aux_functions import resolve_dual_package_rows
+from jkp.data.aux_functions import prefer_global
 
 pytestmark = pytest.mark.unit
 
@@ -32,8 +32,15 @@ def _row(gvkey: str, source: str, **values) -> dict:
     return base
 
 
+def _prefer_global(frame: pl.DataFrame, keys: list[str]) -> pl.LazyFrame:
+    rows = frame.lazy()
+    return prefer_global(
+        rows.filter(pl.col("source") == "GLOBAL"), rows.filter(pl.col("source") == "NA"), keys
+    )
+
+
 def _resolve(rows: list[dict]) -> pl.DataFrame:
-    return resolve_dual_package_rows(pl.DataFrame(rows).lazy(), key_cols=KEY).collect()
+    return _prefer_global(pl.DataFrame(rows), KEY).collect()
 
 
 def test_bank_keeps_global_definition_despite_richer_na_filing() -> None:
@@ -123,12 +130,12 @@ def _qrow(gvkey: str, source: str, fyearq: int, fqtr: int, **values) -> dict:
 
 def _resolve_q(rows: list[dict]) -> pl.DataFrame:
     return (
-        resolve_dual_package_rows(
+        _prefer_global(
             pl.DataFrame(
                 rows,
                 schema_overrides={"atq": pl.Float64, "saley": pl.Float64, "capxy": pl.Float64},
-            ).lazy(),
-            key_cols=QKEY,
+            ),
+            QKEY,
         )
         .collect()
         .sort(QKEY)
@@ -195,9 +202,7 @@ def test_quarterly_key_is_supported() -> None:
         }
         for s, c in (("GLOBAL", None), ("NA", 3.0))
     ]
-    out = resolve_dual_package_rows(
-        pl.DataFrame(rows).lazy(), key_cols=["gvkey", "fyr", "fyearq", "fqtr"]
-    ).collect()
+    out = _prefer_global(pl.DataFrame(rows), ["gvkey", "fyr", "fyearq", "fqtr"]).collect()
     assert out.height == 1
     assert out["source"][0] == "GLOBAL"
 
