@@ -339,6 +339,7 @@ class TestLaunchTemplate:
             DB_REPLACE="1",
             COUNTRIES="usa",
             UNATTENDED="0",
+            IMAGE_TAG="test-x",
         )
         result = subprocess.run(
             [bash, LAUNCH.as_posix(), "--template"], env=env, capture_output=True, text=True
@@ -379,6 +380,7 @@ class TestLaunchTemplate:
             'COUNTRIES=""',
             'PARAM="/jkp-data/production/env"',
             'PARAM_EPHEMERAL="0"',
+            "IMAGE=485357734136.dkr.ecr.eu-central-1.amazonaws.com/jkp-data:production",
         ):
             assert line in user_data, line
 

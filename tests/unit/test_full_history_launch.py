@@ -35,8 +35,10 @@ def run_bash(bash: str, script: str, overrides: dict[str, str]) -> subprocess.Co
         MSYS_NO_PATHCONV="1",
     )
     env.update(overrides)
+    # Through stdin, not `bash -c`: Git for Windows truncates a command line past
+    # 8191 characters, and the launcher prefix alone is longer than that.
     return subprocess.run(
-        [bash, "-c", script], env=env, capture_output=True, text=True, check=False
+        [bash, "-s"], input=script, env=env, capture_output=True, text=True, check=False
     )
 
 

@@ -36,7 +36,10 @@ RUN_TAG="${1:-prod-$(date -u +%Y%m%d)}"
 REGION=eu-central-1
 ACCOUNT=485357734136
 REGISTRY="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com"
-IMAGE="$REGISTRY/jkp-data:production"
+# Only compustat_migration publishes :production. A test run of another branch
+# pushes its own tag (DOCKER.md) and names it here; a template ignores it.
+IMAGE_TAG="${IMAGE_TAG:-production}"
+IMAGE="$REGISTRY/jkp-data:$IMAGE_TAG"
 BUCKET="jkp-data-runs-$ACCOUNT-$REGION"
 TOPIC="arn:aws:sns:$REGION:$ACCOUNT:jkp-spot-run-alerts"
 ROLE=jkp-data-run-role
@@ -133,6 +136,7 @@ UNATTENDED="${UNATTENDED:-0}"
 # host resolves them at boot, so the template never goes stale.
 if [ "$TEMPLATE_MODE" = "1" ]; then
   RUN_TAG=auto END_DATE=auto UNATTENDED=1 MARKET=ondemand KEEP_INTERIM=1
+  IMAGE_TAG=production IMAGE="$REGISTRY/jkp-data:production"
   FULL_HISTORY=0 START_DATE="" PRODUCTION_YEARS="" COUNTRIES="" WORKERS=""
   DB_UPDATE=1 DB_REPLACE=0 DB_UPLOAD=1
   CREDENTIAL_PARAM="${CREDENTIAL_PARAM:-/jkp-data/production/env}"
@@ -195,8 +199,8 @@ else
   fi
 fi
 aws ecr describe-images --region "$REGION" --repository-name jkp-data \
-  --image-ids imageTag=production >/dev/null \
-  || { echo "Image jkp-data:production missing from ECR; build and push first" >&2; exit 1; }
+  --image-ids imageTag="$IMAGE_TAG" >/dev/null \
+  || { echo "Image jkp-data:$IMAGE_TAG missing from ECR; build and push first" >&2; exit 1; }
 
 echo "== ensuring S3 bucket =="
 aws s3api create-bucket --bucket "$BUCKET" --region "$REGION" \
@@ -375,6 +379,7 @@ echo "instance running; the host now fetches its credential and starts the run"
 cat <<EOF
 
 Launched. Instance: $INSTANCE   Artifacts: s3://$BUCKET/$RUN_TAG/
+Image: $IMAGE
 Instance type: $INSTANCE_TYPE ($MARKET)   Workers: ${WORKERS:-config default}
 Full source history: $FULL_HISTORY   Start date: ${START_DATE:-image default}   End date: $END_DATE
 Production CSV years: ${PRODUCTION_YEARS:-image default} (0 means all history)

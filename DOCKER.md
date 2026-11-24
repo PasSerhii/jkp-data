@@ -91,6 +91,17 @@ Rebuild and push whenever the pipeline code changes. The tag is mutable and
 carries no version marker, so what it points at is only ever "the last thing
 pushed" — check `git log` for what that was.
 
+To test a branch without touching `:production`, push it under its own tag and
+name that tag at launch. The scheduled run's template always uses `:production`.
+
+```bash
+SHA=$(git rev-parse --short HEAD)
+docker build --platform linux/amd64 --provenance=false --sbom=false \
+  --label org.opencontainers.image.revision=$SHA -t "$Registry/jkp-data:test-$SHA" .
+docker push "$Registry/jkp-data:test-$SHA"
+IMAGE_TAG=test-$SHA MARKET=spot DB_UPDATE=0 scripts/aws/launch.sh test-$SHA
+```
+
 ## Run on EC2
 
 Attach an adequately sized EBS volume and prepare its mount for the container's
