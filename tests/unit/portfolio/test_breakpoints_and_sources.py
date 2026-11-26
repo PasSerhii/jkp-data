@@ -20,9 +20,6 @@ COMMON_KWARGS = {
     "pfs": 3,
     "bp_min_n": 5,
     "cmp_key": False,
-    "signals": False,
-    "signals_standardize": False,
-    "signals_w": "vw_cap",
     "daily_pf": False,
     "ind_pf": False,
     "wins_ret": True,
@@ -89,10 +86,10 @@ class TestBpsModes:
 
         ``bp_stock`` is internal, so we replicate the NYSE bp_stock
         expression and confirm it picks out the rows where either
-        ``crsp_exchcd == 1`` (and ``comp_exchg`` null) or
-        ``comp_exchg == 11`` (and ``crsp_exchcd`` null). In the divergent
-        dataset, only the micros (with ``crsp_exchcd=1``, ``comp_exchg``
-        null) match.
+        ``primaryexch == "N"`` and ``conditionaltype == "RW"`` (and ``comp_exchg`` null) or
+        ``comp_exchg == 11`` (and ``primaryexch`` null). In the divergent
+        dataset, only the micros (with ``primaryexch="N"``, ``conditionaltype="RW"``,
+        ``comp_exchg`` null) match.
         """
         excntry = "USA"
         df = make_breakpoint_divergent_dataset(seed=0)
@@ -103,12 +100,16 @@ class TestBpsModes:
         # Replicate the nyse bp_stock expression from portfolio.py:288-291.
         bp_stock = df.select(
             (
-                ((pl.col("crsp_exchcd") == 1) & pl.col("comp_exchg").is_null())
-                | ((pl.col("comp_exchg") == 11) & pl.col("crsp_exchcd").is_null())
+                (
+                    (pl.col("primaryexch") == "N")
+                    & (pl.col("conditionaltype") == "RW")
+                    & pl.col("comp_exchg").is_null()
+                )
+                | ((pl.col("comp_exchg") == 11) & pl.col("primaryexch").is_null())
             ).alias("bp_stock"),
             pl.col("size_grp"),
         )
-        # Only micros (with crsp_exchcd=1, comp_exchg null) are NYSE flagged.
+        # Only micros (with primaryexch=N, conditionaltype=RW, comp_exchg null) are NYSE flagged.
         n_micro = bp_stock.filter(pl.col("size_grp") == "micro").height
         assert bp_stock.filter(pl.col("size_grp") == "micro")["bp_stock"].sum() == n_micro
         # Large rows have comp_exchg=12 (not NYSE) → not flagged.
@@ -214,7 +215,7 @@ class TestSourceFilter:
         assert pf_returns.height > 0
 
         # Compute expected n: rows surviving size_grp/me/ret_exc_lead1m
-        # non-null filters AND the source filter AND char_a non-null AND
+        # non-null filters AND the source filter AND char_a neither null nor NaN AND
         # bp_n>=bp_min_n per eom. The bp_n filter applies to every row whose
         # eom has enough bp stocks; with ~80 rows per eom and the size_grp
         # distribution, bp_n is comfortably >= 5.
@@ -223,6 +224,7 @@ class TestSourceFilter:
             & pl.col("me").is_not_null()
             & pl.col("ret_exc_lead1m").is_not_null()
             & pl.col("char_a").is_not_null()
+            & pl.col("char_a").is_not_nan()
         )
         if source == ["CRSP"]:
             expected = expected.filter(pl.col("source_crsp") == 1)

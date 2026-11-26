@@ -62,13 +62,41 @@ NUMERIC_COLS_BY_FILE: dict[str, dict[str, dict]] = {
         "ret_vw": STANDARD,
         "ret_vw_cap": STANDARD,
     },
-    "clusters": {
+    "themes": {
+        "n_subthemes": TIGHT,
         "n_factors": TIGHT,
         "ret_ew": TIGHT,
         "ret_vw": STANDARD,
         "ret_vw_cap": STANDARD,
     },
-    "cmp": {"n_stocks": TIGHT, "ret_weighted": STANDARD, "signal_weighted": STANDARD},
+    "subthemes": {
+        "n_factors": TIGHT,
+        "ret_ew": TIGHT,
+        "ret_vw": STANDARD,
+        "ret_vw_cap": STANDARD,
+    },
+    "cmp": {
+        "n_stocks": TIGHT,
+        "ret_weighted": STANDARD,
+        "signal_weighted": STANDARD,
+    },
+    **{
+        f"hml_cmp_{n_groups}": {
+            "n_stocks": TIGHT,
+            "ret_weighted": STANDARD,
+            "signal_weighted": STANDARD,
+        }
+        for n_groups in (1, 2, 5)
+    },
+    **{
+        f"lms_cmp_{n_groups}": {
+            "direction": TIGHT,
+            "n_stocks": TIGHT,
+            "ret_weighted": STANDARD,
+            "signal_weighted": STANDARD,
+        }
+        for n_groups in (1, 2, 5)
+    },
     "industry_gics": {
         "n": TIGHT,
         "ret_ew": TIGHT,
@@ -96,7 +124,8 @@ NUMERIC_COLS_BY_FILE: dict[str, dict[str, dict]] = {
         "ret_vw": STANDARD,
         "ret_vw_cap": STANDARD,
     },
-    "clusters_daily": {
+    "themes_daily": {
+        "n_subthemes": TIGHT,
         "n_factors": TIGHT,
         "ret_ew": TIGHT,
         "ret_vw": STANDARD,
@@ -189,10 +218,13 @@ def make_country_characteristics(
         p=[0.10, 0.25, 0.35, 0.20, 0.10],
     ).tolist()
     source_crsp_per_id: list[int] = rng.choice([0, 1], size=n_ids, p=[0.4, 0.6]).tolist()
-    crsp_exchcd_choices = rng.choice([1, 2, 3], size=n_ids).tolist()
+    primaryexch_choices = rng.choice(["N", "A", "Q"], size=n_ids).tolist()
     comp_exchg_choices = rng.choice([11, 12, 13], size=n_ids).tolist()
-    crsp_exchcd_per_id: list[int | None] = [
-        int(crsp_exchcd_choices[i]) if source_crsp_per_id[i] == 1 else None for i in range(n_ids)
+    primaryexch_per_id: list[str | None] = [
+        primaryexch_choices[i] if source_crsp_per_id[i] == 1 else None for i in range(n_ids)
+    ]
+    conditionaltype_per_id: list[str | None] = [
+        "RW" if primaryexch_per_id[i] is not None else None for i in range(n_ids)
     ]
     comp_exchg_per_id: list[int | None] = [
         int(comp_exchg_choices[i]) if source_crsp_per_id[i] == 0 else None for i in range(n_ids)
@@ -205,7 +237,8 @@ def make_country_characteristics(
     eom_col: list[date] = []
     sg_col: list[str] = []
     sc_col: list[int] = []
-    ce_col: list[int | None] = []
+    pe_col: list[str | None] = []
+    ct_col: list[str | None] = []
     cx_col: list[int | None] = []
     gics_col: list[str] = []
     ff49_col: list[int] = []
@@ -215,7 +248,8 @@ def make_country_characteristics(
             eom_col.append(eom)
             sg_col.append(size_grps_per_id[i])
             sc_col.append(int(source_crsp_per_id[i]))
-            ce_col.append(crsp_exchcd_per_id[i])
+            pe_col.append(primaryexch_per_id[i])
+            ct_col.append(conditionaltype_per_id[i])
             cx_col.append(comp_exchg_per_id[i])
             gics_col.append(gics_per_id[i])
             ff49_col.append(int(ff49_per_id[i]))
@@ -237,7 +271,16 @@ def make_country_characteristics(
             "eom": pl.Series("eom", eom_col, dtype=pl.Date),
             "source_crsp": pl.Series("source_crsp", sc_col, dtype=pl.Int64),
             "comp_exchg": pl.Series("comp_exchg", cx_col, dtype=pl.Int64),
-            "crsp_exchcd": pl.Series("crsp_exchcd", ce_col, dtype=pl.Int64),
+            "primaryexch": pl.Series("primaryexch", pe_col, dtype=pl.Utf8),
+            "conditionaltype": pl.Series("conditionaltype", ct_col, dtype=pl.Utf8),
+            "crsp_nyse": pl.Series(
+                "crsp_nyse",
+                [
+                    1 if pe == "N" and ct == "RW" else 0
+                    for pe, ct in zip(pe_col, ct_col, strict=True)
+                ],
+                dtype=pl.Int32,
+            ),
             "size_grp": pl.Series("size_grp", sg_col, dtype=pl.Utf8),
             "ret_exc": pl.Series("ret_exc", ret_exc, dtype=pl.Float64),
             "ret_exc_lead1m": pl.Series("ret_exc_lead1m", ret_exc_lead1m, dtype=pl.Float64),
@@ -443,17 +486,17 @@ def make_known_monotone_dataset(
 
     size_grps = rng.choice(["mega", "large", "small", "nano"], size=n_ids).tolist()
     source_crsp = rng.choice([0, 1], size=n_ids, p=[0.4, 0.6]).tolist()
-    crsp_exchcd_raw = rng.choice([1, 2, 3], size=n_ids).tolist()
+    primaryexch_raw = rng.choice(["N", "A", "Q"], size=n_ids).tolist()
     comp_exchg_raw = rng.choice([11, 12, 13], size=n_ids).tolist()
     gics_sectors = rng.choice([10, 15, 20, 25], size=n_ids).tolist()
     ff49_per_id = rng.choice([1, 5, 10, 15, 20], size=n_ids).tolist()
 
     sg_col = [size_grps[(i - 1) % n_ids] for i in id_col]
     sc_col = [int(source_crsp[(i - 1) % n_ids]) for i in id_col]
-    ce_col = [
-        int(crsp_exchcd_raw[(i - 1) % n_ids]) if sc_col[k] == 1 else None
-        for k, i in enumerate(id_col)
+    pe_col = [
+        primaryexch_raw[(i - 1) % n_ids] if sc_col[k] == 1 else None for k, i in enumerate(id_col)
     ]
+    ct_col = ["RW" if pe is not None else None for pe in pe_col]
     cx_col = [
         int(comp_exchg_raw[(i - 1) % n_ids]) if sc_col[k] == 0 else None
         for k, i in enumerate(id_col)
@@ -478,7 +521,16 @@ def make_known_monotone_dataset(
             "me_cap": pl.Series("me_cap", me_cap, dtype=pl.Float64),
             "nyse_p80": pl.Series("nyse_p80", nyse_p80, dtype=pl.Float64),
             "comp_exchg": pl.Series("comp_exchg", cx_col, dtype=pl.Int64),
-            "crsp_exchcd": pl.Series("crsp_exchcd", ce_col, dtype=pl.Int64),
+            "primaryexch": pl.Series("primaryexch", pe_col, dtype=pl.Utf8),
+            "conditionaltype": pl.Series("conditionaltype", ct_col, dtype=pl.Utf8),
+            "crsp_nyse": pl.Series(
+                "crsp_nyse",
+                [
+                    1 if pe == "N" and ct == "RW" else 0
+                    for pe, ct in zip(pe_col, ct_col, strict=True)
+                ],
+                dtype=pl.Int32,
+            ),
             "ret_exc": pl.Series("ret_exc", ret_exc, dtype=pl.Float64),
             "ret_exc_lead1m": pl.Series("ret_exc_lead1m", ret_exc_lead1m, dtype=pl.Float64),
             "ff49": pl.Series("ff49", ff49_col, dtype=pl.Int64),
@@ -499,7 +551,8 @@ def make_breakpoint_divergent_dataset(seed: int = 42) -> pl.DataFrame:
     # First half: NYSE-flagged but micro-cap. Second half: non-NYSE but large.
     size_grps = (["micro"] * half) + (["large"] * (n_ids - half))
     source_crsp = ([1] * half) + ([0] * (n_ids - half))
-    crsp_exchcd = ([1] * half) + ([None] * (n_ids - half))
+    primaryexch = (["N"] * half) + ([None] * (n_ids - half))
+    conditionaltype = (["RW"] * half) + ([None] * (n_ids - half))
     comp_exchg = ([None] * half) + ([12] * (n_ids - half))
 
     n_rows = n_ids * n_months
@@ -507,7 +560,8 @@ def make_breakpoint_divergent_dataset(seed: int = 42) -> pl.DataFrame:
     eom_col: list[date] = []
     sg_col: list[str] = []
     sc_col: list[int] = []
-    ce_col: list[int | None] = []
+    pe_col: list[str | None] = []
+    ct_col: list[str | None] = []
     cx_col: list[int | None] = []
     for eom in eoms:
         for i in range(n_ids):
@@ -515,15 +569,16 @@ def make_breakpoint_divergent_dataset(seed: int = 42) -> pl.DataFrame:
             eom_col.append(eom)
             sg_col.append(size_grps[i])
             sc_col.append(source_crsp[i])
-            ce_col.append(crsp_exchcd[i])
+            pe_col.append(primaryexch[i])
+            ct_col.append(conditionaltype[i])
             cx_col.append(comp_exchg[i])
 
     me = np.exp(rng.normal(7.0, 1.0, n_rows))
     ret_exc = rng.normal(0.0, 0.05, n_rows)
     ret_exc_lead1m = rng.normal(0.0, 0.05, n_rows)
     char_a = rng.normal(0.0, 1.0, n_rows)
-    gics_col = ["20101010"] * n_rows
-    ff49_col = [1] * n_rows
+    gics_col_s = ["20101010"] * n_rows
+    ff49_col_s = [1] * n_rows
 
     return pl.DataFrame(
         {
@@ -532,30 +587,25 @@ def make_breakpoint_divergent_dataset(seed: int = 42) -> pl.DataFrame:
             "excntry": pl.Series("excntry", ["USA"] * n_rows, dtype=pl.Utf8),
             "source_crsp": pl.Series("source_crsp", sc_col, dtype=pl.Int64),
             "comp_exchg": pl.Series("comp_exchg", cx_col, dtype=pl.Int64),
-            "crsp_exchcd": pl.Series("crsp_exchcd", ce_col, dtype=pl.Int64),
+            "primaryexch": pl.Series("primaryexch", pe_col, dtype=pl.Utf8),
+            "conditionaltype": pl.Series("conditionaltype", ct_col, dtype=pl.Utf8),
+            "crsp_nyse": pl.Series(
+                "crsp_nyse",
+                [
+                    1 if pe == "N" and ct == "RW" else 0
+                    for pe, ct in zip(pe_col, ct_col, strict=True)
+                ],
+                dtype=pl.Int32,
+            ),
             "size_grp": pl.Series("size_grp", sg_col, dtype=pl.Utf8),
             "me": pl.Series("me", me, dtype=pl.Float64),
             "ret_exc": pl.Series("ret_exc", ret_exc, dtype=pl.Float64),
             "ret_exc_lead1m": pl.Series("ret_exc_lead1m", ret_exc_lead1m, dtype=pl.Float64),
-            "ff49": pl.Series("ff49", ff49_col, dtype=pl.Int64),
-            "gics": pl.Series("gics", gics_col, dtype=pl.Utf8),
+            "ff49": pl.Series("ff49", ff49_col_s, dtype=pl.Int64),
+            "gics": pl.Series("gics", gics_col_s, dtype=pl.Utf8),
             "char_a": pl.Series("char_a", char_a, dtype=pl.Float64),
         }
     )
-
-
-def make_signals_dataset(seed: int = 42, null_rate: float = 0.10) -> pl.DataFrame:
-    """Like ``make_known_monotone_dataset`` but with intentionally null cells."""
-    df = make_known_monotone_dataset(seed=seed, n_chars=3, n_eoms=6, n_ids=60)
-    rng = np.random.default_rng(seed + 1)
-    char_cols = [c for c in df.columns if c.startswith("char_")]
-    n = df.height
-    for col in char_cols:
-        mask = rng.random(n) < null_rate
-        vals = df[col].to_numpy().copy()
-        vals[mask] = np.nan
-        df = df.with_columns(pl.Series(col, vals, dtype=pl.Float64))
-    return df
 
 
 def make_cmp_dataset(seed: int = 42) -> pl.DataFrame:
@@ -592,7 +642,7 @@ def make_market_returns(countries: list[str], dates: list[date]) -> pl.DataFrame
 
 
 # ---------------------------------------------------------------------------
-# Stub resource writers (factor_details, country_classification, cluster_labels)
+# Stub resource writers (country_classification, themes)
 # ---------------------------------------------------------------------------
 
 
@@ -650,65 +700,44 @@ def make_multi_region_classification(tmp_path: Path) -> Path:
     return out
 
 
-def make_factor_details(
+def make_themes_dir(
     tmp_path: Path,
-    characteristics: list[str],
+    characteristic_to_cluster: dict[str, str],
     directions: list[int] | None = None,
 ) -> Path:
-    """Write a stub ``factor_details.xlsx`` (sheet ``details``).
+    """Write a stub themes folder with a v0 and a v1.0 version.
 
-    Production reads xlsx; the test stub matches the production format.
-    Requires ``xlsxwriter`` (test-only dependency).
+    v0 (``superseded_themes/v0/``) groups the characteristics by
+    ``characteristic_to_cluster`` with ``directions`` (default all 1). The
+    v1.0-format ``themes.csv`` puts the first half of the characteristics in
+    subtheme "Sub A" and the rest in "Sub B" (subtheme sign -1), both under
+    theme "Theme X". Patch ``jkp.data.paths.get_themes_dir`` to return it.
     """
+    chars = list(characteristic_to_cluster)
     if directions is None:
-        directions = [1] * len(characteristics)
-    if len(directions) != len(characteristics):
-        raise ValueError("directions length must match characteristics length")
-    out = tmp_path / "factor_details.xlsx"
+        directions = [1] * len(chars)
+    themes_dir = tmp_path / "themes"
+    v0 = themes_dir / "superseded_themes" / "v0"
+    v0.mkdir(parents=True)
+    pl.DataFrame(
+        {"characteristic": chars, "cluster": list(characteristic_to_cluster.values())}
+    ).write_csv(v0 / "cluster_labels.csv")
+    pl.DataFrame({"characteristic": chars, "direction": directions}).write_csv(
+        v0 / "factor_directions.csv"
+    )
+    half = (len(chars) + 1) // 2
     pl.DataFrame(
         {
-            "abr_jkp": pl.Series("abr_jkp", characteristics, dtype=pl.Utf8),
-            "direction": pl.Series("direction", directions, dtype=pl.Int64),
+            "characteristic": chars,
+            "theme": "Theme X",
+            "subtheme": ["Sub A"] * half + ["Sub B"] * (len(chars) - half),
+            "subtheme_sign": [1] * half + [-1] * (len(chars) - half),
+            "theme_sign": 1,
+            "factor_sign": 1,
+            "version": "v1.0",
         }
-    ).write_excel(workbook=out, worksheet="details")
-    return out
-
-
-def make_cluster_labels(tmp_path: Path, characteristic_to_cluster: dict[str, str]) -> Path:
-    """Write a stub cluster labels as **parquet** (production uses csv)."""
-    out = tmp_path / "cluster_labels.parquet"
-    pl.DataFrame(
-        {
-            "characteristic": pl.Series(
-                "characteristic", list(characteristic_to_cluster.keys()), dtype=pl.Utf8
-            ),
-            "cluster": pl.Series(
-                "cluster", list(characteristic_to_cluster.values()), dtype=pl.Utf8
-            ),
-        }
-    ).write_parquet(out)
-    return out
-
-
-def patch_resource_readers(monkeypatch) -> None:
-    """Reroute ``pl.read_csv`` / ``pl.scan_csv`` inside ``jkp.data.portfolio``
-    to parquet readers so tests can ship the cluster-labels stub as parquet
-    rather than csv. xlsx-format stubs (``factor_details``,
-    ``country_classification``) match production and need no patch.
-    """
-    import jkp.data.portfolio as _pmod
-
-    _real_read_parquet = _pmod.pl.read_parquet
-    _real_scan_parquet = _pmod.pl.scan_parquet
-
-    def _fake_read_csv(path, **_kw):
-        return _real_read_parquet(path)
-
-    def _fake_scan_csv(path, **_kw):
-        return _real_scan_parquet(path)
-
-    monkeypatch.setattr(_pmod.pl, "read_csv", _fake_read_csv)
-    monkeypatch.setattr(_pmod.pl, "scan_csv", _fake_scan_csv)
+    ).write_csv(themes_dir / "themes.csv")
+    return themes_dir
 
 
 # ---------------------------------------------------------------------------
@@ -794,8 +823,6 @@ def get_numeric_spec(stem: str, parent: str | None = None) -> dict[str, dict]:
             return NUMERIC_COLS_BY_FILE["country"]
         if parent in ("regional_factors", "regional_factors_daily"):
             return NUMERIC_COLS_BY_FILE["regional"]
-        if parent in ("regional_clusters", "regional_clusters_daily"):
-            return NUMERIC_COLS_BY_FILE["clusters"]
     if stem in NUMERIC_COLS_BY_FILE:
         return NUMERIC_COLS_BY_FILE[stem]
     for prefix, spec in NUMERIC_COLS_BY_FILE.items():
@@ -813,7 +840,8 @@ def sort_key_cols(df: pl.DataFrame) -> list[str]:
             "excntry",
             "region",
             "characteristic",
-            "cluster",
+            "theme",
+            "subtheme",
             "gics",
             "ff49",
             "pf",

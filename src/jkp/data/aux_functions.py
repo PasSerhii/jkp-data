@@ -1,26 +1,193 @@
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
+import hashlib
+import itertools
+import json
 import operator
 import os
+import queue
 import re
 import shutil
+import threading
 import time
-from datetime import date
+import warnings
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from math import exp, sqrt
 from pathlib import Path
 
 import duckdb
-import ibis
 import polars as pl
 import polars_ds as pds
 import polars_ols  # noqa: F401 - required for least_squares method on polars expressions
-from ibis import _
 from polars import col
 
-from .config import COLLECT_CHUNK_SIZE, END_DATE, MAIN_FILTERS
+# isort: split
+import numpy as np
+from numba import get_num_threads, njit, prange
+
+from .compustat_fixes import (
+    SPLIT_EVENTS_TABLE,
+    correct_source_switch_returns,
+    download_split_events_attached,
+    register_security_ajex_at_report,
+    restore_missed_splits,
+)
+from .config import (
+    CALENDAR_RUN_MAX_GAP_DAYS,
+    CMP_MIN_STD,
+    CMP_SIZE_GROUPS,
+    DAILY_TURNOVER_FIXED_POINT_SCALE,
+    END_DATE,
+    MAIN_FILTERS,
+    MAX_DAILY_COMPUSTAT_DOWNLOAD_WORKERS,
+    NI_AT_MIN_STD,
+    RES_MOM_MIN_STD,
+    RET_MIN_STD,
+)
+from .industry import (
+    build_industry_history_query,
+    company_industry_codes,
+    fill_from_company_header,
+    fill_missing_industry_codes,
+    resolve_industry_history,
+)
 from .output_writer import write_dataframe
-from .paths import DataPaths
+from .paths import DataPaths, get_fx_cad_backfill_path
+from .runtime_monitor import get_active_monitor
+from .wrds_connection import gen_wrds_connection_info, wrds_password_env
+
+# Frozen pipeline input contract for the three largest Compustat downloads.
+# Keeping the projection here makes the production downloader independent of
+# validation scripts and prevents unused WRDS-compatibility columns from being
+# transferred to every run.
+LARGE_COMPUSTAT_COLUMNS: dict[str, tuple[str, ...]] = {
+    "comp.secd": (
+        "ajexdi",
+        "conm",
+        "cshoc",
+        "cshtrd",
+        "curcdd",
+        "curcddv",
+        "cusip",
+        "datadate",
+        "div",
+        "divd",
+        "divsp",
+        "exchg",
+        "gvkey",
+        "iid",
+        "prccd",
+        "prchd",
+        "prcld",
+        "prcod",
+        "prcstd",
+        "tpci",
+        "trfd",
+    ),
+    "comp.g_secd": (
+        "ajexdi",
+        "conm",
+        "cshoc",
+        "cshtrd",
+        "curcdd",
+        "curcddv",
+        "datadate",
+        "div",
+        "divd",
+        "divsp",
+        "exchg",
+        "gvkey",
+        "iid",
+        "isin",
+        "monthend",
+        "prccd",
+        "prchd",
+        "prcld",
+        "prcod",
+        "prcstd",
+        "qunit",
+        "sedol",
+        "tpci",
+        "trfd",
+    ),
+    "comp.secm": (
+        "ajexm",
+        "csfsm",
+        "cshom",
+        "cshoq",
+        "cshtrm",
+        "curcddvm",
+        "curcdm",
+        "datadate",
+        "dvpsxm",
+        "exchg",
+        "gvkey",
+        "iid",
+        "prccm",
+        "prchm",
+        "prclm",
+        "tpci",
+        "trfm",
+    ),
+}
+
+DAILY_COMPUSTAT_PAIR_HEADERS = {
+    "comp.secd": "comp.security",
+    "comp.g_secd": "comp.g_security",
+}
+# 350 pairs per batch. Each batch is one query against the secd/g_secd views, and
+# only g_secd carries a measurable fixed cost per query (~2.5s, against ~1.79s per
+# MiB of payload), so larger batches amortise that away. The ceiling is the
+# statement timeout in with_pg_statement_timeout (900s): at 250 pairs the slowest
+# observed batch was 64.6s, so 350 projects to ~90s and leaves a 10x margin before
+# a batch would be killed. The timeout was 300s until 2026-09-22, when the whole-
+# table comp.g_fundq download (240s on 2026-09-01) exceeded it on a slower RDS day
+# and failed the run; the same conninfo serves the header tables and the batches,
+# and the largest header view needs the headroom more than the batches need a
+# tight kill. Raise the batch size only with that margin recomputed from a real run.
+DAILY_COMPUSTAT_BATCH_SIZE = 350
+DAILY_COMPUSTAT_BATCH_MAX_RETRIES = 3
+DAILY_COMPUSTAT_RETRY_BACKOFF_SECONDS = (5.0, 10.0, 20.0)
+
+REUSABLE_COMPUSTAT_TABLES: tuple[str, ...] = (
+    "comp.exrt_dly",
+    "ff.factors_monthly",
+    "comp.g_security",
+    "comp.security",
+    "comp.r_ex_codes",
+    "comp.g_sec_history",
+    "comp.sec_history",
+    "comp.sec_id_history",
+    "comp.industry_history",
+    "comp.company",
+    "comp.g_company",
+    "comp.funda",
+    "comp.fundq",
+    "comp.secm",
+    "comp.g_co_hgic",
+    "comp.g_funda",
+    "comp.co_hgic",
+    "comp.g_fundq",
+    "comp.secd",
+    "comp.g_secd",
+    SPLIT_EVENTS_TABLE,
+)
+
+REUSABLE_CRSP_TABLES: tuple[str, ...] = (
+    "crsp.stksecurityinfohist",
+    "crsp.stkissuerinfohist",
+    "crsp.ccmxpf_lnkhist",
+    "crsp.stkdelists",
+    "crsp.indmthseriesdata_ind",
+    "crsp.indseriesinfohdr_ind",
+    "crsp.msf_v2",
+    "crsp.dsf_v2",
+)
 
 
 def fl_none():
@@ -34,41 +201,74 @@ def bo_false():
 def measure_time(func):
     """
     Description:
-        Decorator to time a function and print start/end timestamps and elapsed minutes:seconds.
+        Decorator recording a function as a monitored pipeline step, falling back to
+        printing timings when no monitor is active.
 
     Steps:
-        1) Record start time and print function name + start.
-        2) Execute the wrapped function and capture result.
-        3) Record end time; compute and print duration.
+        1) Resolve the step name, honouring a caller-supplied ``_step_name``.
+        2) Open a monitor step, or print a single start line when unmonitored.
+        3) Execute the wrapped function, closing the step on success or failure.
         4) Return the original result.
 
     Output:
-        Prints timing info to stdout; returns wrapped function's result.
+        Rows in step_timings.csv when monitored; otherwise one-line timings on
+        stdout. Returns the wrapped function's result unchanged.
+
+    Notes:
+        Pass ``_step_name="label"`` to distinguish repeated calls of the same
+        function -- ``roll_apply_daily`` runs 19 times over different (window,
+        variable) pairs, and three of those share the ``zero_trades`` variable, so
+        the bare function name cannot tell them apart. The kwarg is consumed here
+        and never reaches the wrapped function.
+
+        Output is written as single atomic lines. The rolling-daily fan-out runs
+        these on four worker threads, and the previous multi-line form interleaved
+        into unreadable fragments.
     """
 
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
+        step_name = kwargs.pop("_step_name", None) or func.__name__
+        monitor = get_active_monitor()
+        step_token = monitor.step_started(step_name) if monitor is not None else None
         start_time = time.time()
-        print(f"Function       : {func.__name__.upper()}", flush=True)
+        if monitor is None:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_time))
+            print(f"START {step_name} at {stamp}", flush=True)
+        try:
+            result = func(*args, **kwargs)
+        except BaseException as error:
+            if monitor is not None and step_token is not None:
+                monitor.step_finished(step_token, error)
+            else:
+                elapsed = time.time() - start_time
+                print(
+                    f"FAILED {step_name} after {elapsed:.2f}s "
+                    f"type={type(error).__name__} message={error}",
+                    flush=True,
+                )
+            raise
+        if monitor is not None and step_token is not None:
+            monitor.step_finished(step_token)
+            return result
+        total_seconds = time.time() - start_time
+        minutes, seconds = divmod(total_seconds, 60)
         print(
-            f"Start          : {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(start_time))}",
+            f"END {step_name} in {int(minutes)}m {seconds:.2f}s",
             flush=True,
         )
-        result = func(*args, **kwargs)
-        end_time = time.time()
-        print(
-            f"End            : {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(end_time))}",
-            flush=True,
-        )
-        # Calculate total seconds
-        total_seconds = end_time - start_time
-        # Calculate minutes and seconds
-        minutes = int(total_seconds // 60)
-        seconds = total_seconds % 60
-        print(f"Execution time : {minutes} minutes and {seconds:.2f} seconds", flush=True)
-        print()
         return result
 
     return wrapper
+
+
+def _report_progress(message: str) -> None:
+    """Write progress to the durable run log when a monitored build is active."""
+    monitor = get_active_monitor()
+    if monitor is not None:
+        monitor.note(message)
+    else:
+        print(message, flush=True)
 
 
 @measure_time
@@ -78,7 +278,8 @@ def setup_folder_structure(paths: DataPaths) -> None:
         Create the pipeline's folder structure under the user-specified output directory.
 
     Steps:
-        1) Create directories: raw_tables, raw_data_dfs, characteristics, return_data, accounting_data, other_output, portfolios.
+        1) Create directories: raw_tables, raw_data_dfs, characteristics, return_data,
+           accounting_data, other_output, portfolios, production/{monthly,daily}.
         2) Copy the data README (license and citation info) into the output directory.
 
     Output:
@@ -96,27 +297,65 @@ def setup_folder_structure(paths: DataPaths) -> None:
     (paths.processed_dir / "accounting_data").mkdir(parents=True, exist_ok=True)
     (paths.processed_dir / "other_output").mkdir(parents=True, exist_ok=True)
     (paths.processed_dir / "portfolios").mkdir(parents=True, exist_ok=True)
+    paths.production_dir.mkdir(parents=True, exist_ok=True)
+    (paths.production_dir / "monthly").mkdir(exist_ok=True)
+    (paths.production_dir / "daily").mkdir(exist_ok=True)
     shutil.copy2(get_data_readme_path(), paths.base_dir / "README.md")
 
 
-def collect_and_write(df, filename, collect_streaming=False):
+def collect_and_write(df, filename):
     """
     Description:
-        Collect a Polars LazyFrame (optionally streaming) and write to Parquet.
+        Collect a Polars LazyFrame and write to Parquet.
         Used for interim files during pipeline execution in main.py.
 
         Note: For final output files (in portfolio.py), use write_dataframe() from
-        output_writer module instead. write_dataframe() supports shrink_dtype,
-        ensures .parquet extension, and integrates with CSV conversion at pipeline end.
+        output_writer module instead. write_dataframe() ensures .parquet extension and
+        integrates with CSV conversion at pipeline end.
 
     Steps:
-        1) df.collect(streaming=collect_streaming).
+        1) df.collect().
         2) write_parquet(filename).
 
     Output:
         Parquet file at `filename`.
     """
-    df.collect(streaming=collect_streaming).write_parquet(filename)
+    df.collect().write_parquet(filename)
+
+
+def _duckdb_connect(paths: DataPaths, database: Path | None = None) -> duckdb.DuckDBPyConnection:
+    """
+    Description:
+        Open a DuckDB connection for a pipeline step.
+
+    Steps:
+        1) Connect to `database`, or in memory when None.
+        2) Use as many threads as CPUs this process may run on (the Slurm allocation, not the
+           node; os.cpu_count() reports the node).
+        3) Spill to interim/__duckdb_tmp, never the working directory.
+
+    Output:
+        DuckDB connection; use it as a context manager so it closes on every exit path.
+    """
+    if hasattr(os, "sched_getaffinity"):
+        threads = len(os.sched_getaffinity(0))
+    else:  # macOS has no CPU affinity
+        threads = os.cpu_count()
+    return duckdb.connect(
+        str(database) if database else ":memory:",
+        config={
+            "threads": threads,
+            "temp_directory": (paths.interim_dir / "__duckdb_tmp").as_posix(),
+        },
+    )
+
+
+def _write_sas_csv(df: pl.DataFrame | pl.LazyFrame, path: Path) -> None:
+    """Write a SAS-style CSV with quoted strings and blank nulls."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(df, pl.LazyFrame):
+        df = df.collect(engine="streaming")
+    df.write_csv(path, quote_style="non_numeric", null_value="")
 
 
 def sic_naics_aux(filename):
@@ -145,25 +384,6 @@ def sic_naics_aux(filename):
         .unique()
     )
     return df
-
-
-def load_age_aux(filename, filter_monthend=False):
-    """
-    Description:
-        Load gvkey–datadate pairs from a parquet; optionally filter to month-end rows.
-
-    Steps:
-        1) Scan parquet lazily.
-        2) If filter_monthend, keep rows with monthend == 1.
-        3) Select gvkey, datadate.
-
-    Output:
-        LazyFrame of (gvkey, datadate).
-    """
-    df = pl.scan_parquet(filename)
-    if filter_monthend:
-        df = df.filter(col("monthend") == 1)
-    return df.select(["gvkey", "datadate"])
 
 
 def comp_hgics_aux(filename):
@@ -200,7 +420,7 @@ def sec_info_aux(filename):
     Output:
         LazyFrame of security status fields.
     """
-    df = pl.scan_parquet(filename).select(["gvkey", "iid", "secstat", "dlrsni"])
+    df = pl.scan_parquet(filename).select(["gvkey", "iid", "secstat", "dlrsni", "dldtei"])
     return df
 
 
@@ -221,47 +441,37 @@ def ex_country_aux(filename):
     return df
 
 
-def header_aux(comp_path, gcomp_path, output_path):
+def header_aux(paths: DataPaths) -> None:
     """
     Description:
         Build a unified Compustat header table combining NA and Global sources (one row per gvkey).
 
     Steps:
-        1) Read NA and Global header parquets into Ibis.
+        1) Read the NA and Global company headers in place with DuckDB.
         2) Select gvkey, prirow, priusa, prican from each.
-        3) Union tables and take the first occurrence per gvkey.
-        4) Write to `output_path` and close connection.
+        3) Keep one row per gvkey: the Global header's row when the gvkey is in both, as
+           prefer_global does for accounting data. (The SAS code kept the NA header's row; the
+           two headers agree on these codes for every shared gvkey in current data.)
+        4) Write to raw_data_dfs/__header.parquet.
 
     Output:
         Parquet header file with unique gvkey rows.
     """
-    con = ibis.duckdb.connect(threads=os.cpu_count())
-    comp = con.read_parquet(comp_path).select(["gvkey", "prirow", "priusa", "prican"])
-    g_comp = con.read_parquet(gcomp_path).select(["gvkey", "prirow", "priusa", "prican"])
-    comp.union(g_comp).distinct(on="gvkey", keep="first").to_parquet(output_path)
-    con.disconnect()
-
-
-def prihist_aux(filename, alias_itemvalue):
-    """
-    Description:
-        Build a unified Compustat header table combining NA and Global sources (one row per gvkey).
-
-    Steps:
-        1) Read NA and Global header parquets into Ibis.
-        2) Select gvkey, prirow, priusa, prican from each.
-        3) Union tables and take the first occurrence per gvkey.
-        4) Write to `output_path` and close connection.
-
-    Output:
-        Parquet header file with unique gvkey rows.
-    """
-    df = (
-        pl.scan_parquet(filename)
-        .filter(col("item") == alias_itemvalue.upper())
-        .select(["gvkey", col("itemvalue").alias(alias_itemvalue), "effdate", "thrudate"])
-    )
-    return df
+    company = (paths.raw_tables_dir / "comp_company.parquet").as_posix()
+    g_company = (paths.raw_tables_dir / "comp_g_company.parquet").as_posix()
+    out = (paths.interim_dir / "raw_data_dfs" / "__header.parquet").as_posix()
+    with _duckdb_connect(paths) as con:
+        con.execute(f"""
+        COPY (
+            SELECT DISTINCT ON (gvkey) gvkey, prirow, priusa, prican
+            FROM (
+                SELECT gvkey, prirow, priusa, prican, 0 AS src FROM read_parquet('{g_company}')
+                UNION ALL
+                SELECT gvkey, prirow, priusa, prican, 1 AS src FROM read_parquet('{company}')
+            )
+            ORDER BY gvkey, src
+        ) TO '{out}' (FORMAT PARQUET)
+        """)
 
 
 def gen_firmshares(paths: DataPaths):
@@ -271,38 +481,40 @@ def gen_firmshares(paths: DataPaths):
         from quarterly (FUNDQ) and annual (FUNDA) NA files.
 
     Steps:
-        1) Load FUNDQ and FUNDA into DuckDB (rename FUNDA at_→at to avoid conflicts).
+        1) Read FUNDQ and FUNDA in place with DuckDB.
         2) Filter to INDL/STD/D/C rows with non-null shares & adj. factors.
         3) SELECT {gvkey, datadate, cshoq→csho_fund, ajexq→ajex_fund} from FUNDQ.
         4) UNION ALL with FUNDA {csho→csho_fund, ajex→ajex_fund}.
-        5) Write to raw_data_dfs/__firm_shares1.parquet.
+        5) Keep one record per (gvkey, datadate): FUNDQ over FUNDA (as SAS's union order
+           and stable nodupkey sort do). When a fiscal year-end change leaves two quarterly
+           records on one date, keep the one with a fiscal quarter, then the highest fyr.
+        6) Write to raw_data_dfs/__firm_shares1.parquet.
 
     Output:
-        Parquet: raw_data_dfs/__firm_shares1.parquet (gvkey, datadate, csho_fund, ajex_fund).
+        Parquet: raw_data_dfs/__firm_shares1.parquet (gvkey, datadate, csho_fund, ajex_fund),
+        unique on (gvkey, datadate).
     """
-    con = ibis.duckdb.connect(threads=os.cpu_count())
-    con.create_table("comp_fundq", con.read_parquet(paths.raw_tables_dir / "comp_fundq.parquet"))
-    con.create_table(
-        "comp_funda",
-        con.read_parquet(paths.raw_tables_dir / "comp_funda.parquet").rename({"at_": "at"}),
-    )
-    con.raw_sql("""
-    CREATE TABLE __firm_shares1 AS
+    fundq = (paths.raw_tables_dir / "comp_fundq.parquet").as_posix()
+    funda = (paths.raw_tables_dir / "comp_funda.parquet").as_posix()
+    out = (paths.interim_dir / "raw_data_dfs" / "__firm_shares1.parquet").as_posix()
+    with _duckdb_connect(paths) as con:
+        con.execute(f"""
+        COPY (
+            SELECT DISTINCT ON (gvkey, datadate) gvkey, datadate, csho_fund, ajex_fund
+            FROM (
+                SELECT gvkey, datadate, cshoq AS csho_fund, ajexq AS ajex_fund, 0 AS source_rank, fqtr, fyr
+                FROM read_parquet('{fundq}')
+                WHERE indfmt = 'INDL' AND datafmt = 'STD' AND popsrc = 'D' AND consol = 'C' AND cshoq IS NOT NULL AND ajexq IS NOT NULL
 
-    SELECT gvkey, datadate, cshoq AS csho_fund, ajexq AS ajex_fund
-    FROM comp_fundq
-    WHERE indfmt = 'INDL' AND datafmt = 'STD' AND popsrc = 'D' AND consol = 'C' AND cshoq IS NOT NULL AND ajexq IS NOT NULL
+                UNION ALL
 
-    UNION ALL
-
-    SELECT gvkey, datadate, csho AS csho_fund, ajex AS ajex_fund
-    FROM comp_funda
-    WHERE indfmt = 'INDL' AND datafmt = 'STD' AND popsrc = 'D' AND consol = 'C' AND csho IS NOT NULL AND ajex IS NOT NULL;
-    """)
-    con.table("__firm_shares1").to_parquet(
-        paths.interim_dir / "raw_data_dfs" / "__firm_shares1.parquet"
-    )
-    con.disconnect()
+                SELECT gvkey, datadate, csho AS csho_fund, ajex AS ajex_fund, 1 AS source_rank, NULL AS fqtr, fyr
+                FROM read_parquet('{funda}')
+                WHERE indfmt = 'INDL' AND datafmt = 'STD' AND popsrc = 'D' AND consol = 'C' AND csho IS NOT NULL AND ajex IS NOT NULL
+            )
+            ORDER BY gvkey, datadate, source_rank, fqtr IS NULL, fyr DESC
+        ) TO '{out}' (FORMAT PARQUET)
+        """)
 
 
 def gen_prihist_files(paths: DataPaths):
@@ -312,111 +524,217 @@ def gen_prihist_files(paths: DataPaths):
         intervals from NA and Global history tables.
 
     Steps:
-        1) Load comp_sec_history and comp_g_sec_history into DuckDB.
-        2) Create three tables by item code: PRIHISTROW (global), PRIHISTUSA (NA), PRIHISTCAN (NA).
+        1) Read comp_sec_history and comp_g_sec_history in place with DuckDB.
+        2) Select three item codes: PRIHISTROW (global), PRIHISTUSA (NA), PRIHISTCAN (NA).
         3) Keep gvkey, itemvalue→flag, effdate, thrudate.
-        4) Write each to raw_data_dfs as separate Parquet files.
+        4) Combine issue-level EXCHG intervals into __exchg_history; fail the
+           build if no EXCHG interval parses (empty history would silently
+           disable point-in-time exchange resolution).
+        5) Write each to raw_data_dfs as separate Parquet files.
 
     Output:
-        Parquets: __prihistrow.parquet, __prihistusa.parquet, __prihistcan.parquet.
+        Parquets: __prihistrow.parquet, __prihistusa.parquet,
+        __prihistcan.parquet, and __exchg_history.parquet.
     """
-    con = ibis.duckdb.connect(threads=os.cpu_count())
-    con.create_table(
-        "comp_sec_history",
-        con.read_parquet(paths.raw_tables_dir / "comp_sec_history.parquet"),
-    )
-    con.create_table(
-        "comp_g_sec_history",
-        con.read_parquet(paths.raw_tables_dir / "comp_g_sec_history.parquet"),
-    )
-    con.raw_sql("""
-    CREATE TABLE __prihistrow AS
-    SELECT gvkey,
-        itemvalue AS prihistrow,
-        effdate,
-        thrudate
-    FROM comp_g_sec_history
-    WHERE item = 'PRIHISTROW';
+    sec_history = (paths.raw_tables_dir / "comp_sec_history.parquet").as_posix()
+    g_sec_history = (paths.raw_tables_dir / "comp_g_sec_history.parquet").as_posix()
+    with _duckdb_connect(paths) as con:
+        for item, source in [
+            ("prihistrow", g_sec_history),
+            ("prihistusa", sec_history),
+            ("prihistcan", sec_history),
+        ]:
+            out = (paths.interim_dir / "raw_data_dfs" / f"__{item}.parquet").as_posix()
+            con.execute(f"""
+            COPY (
+                SELECT gvkey, itemvalue AS {item}, effdate, thrudate
+                FROM read_parquet('{source}')
+                WHERE item = '{item.upper()}'
+            ) TO '{out}' (FORMAT PARQUET)
+            """)
+        con.execute(f"""
+        CREATE TABLE __exchg_history AS
+        SELECT DISTINCT
+            gvkey,
+            iid,
+            -- DuckDB's varchar->int TRY_CAST also parses decimal-formatted
+            -- codes such as '11.0000' and whitespace-padded values
+            TRY_CAST(itemvalue AS INTEGER) AS historical_exchg,
+            effdate,
+            thrudate
+        FROM (
+            SELECT gvkey, iid, itemvalue, effdate, thrudate
+            FROM read_parquet('{sec_history}')
+            WHERE item = 'EXCHG'
 
-    CREATE TABLE __prihistusa AS
-    SELECT gvkey,
-        itemvalue AS prihistusa,
-        effdate,
-        thrudate
-    FROM comp_sec_history
-    WHERE item = 'PRIHISTUSA';
+            UNION ALL
 
-    CREATE TABLE __prihistcan AS
-    SELECT gvkey,
-        itemvalue AS prihistcan,
-        effdate,
-        thrudate
-    FROM comp_sec_history
-    WHERE item = 'PRIHISTCAN';
-    """)
+            SELECT gvkey, iid, itemvalue, effdate, thrudate
+            FROM read_parquet('{g_sec_history}')
+            WHERE item = 'EXCHG'
+        ) history
+        WHERE TRY_CAST(itemvalue AS INTEGER) IS NOT NULL
+        """)
+        # An empty exchange history would make _register_historical_exchange_view
+        # silently fall back to current-header EXCHG everywhere, reintroducing the
+        # point-in-time eligibility bug. Fail the build instead.
+        resolved, raw = con.execute(f"""
+        SELECT
+            (SELECT COUNT(*) FROM __exchg_history),
+            (SELECT COUNT(*)
+             FROM (SELECT item FROM read_parquet('{sec_history}')
+                   UNION ALL
+                   SELECT item FROM read_parquet('{g_sec_history}')) all_items
+             WHERE item = 'EXCHG')
+        """).fetchone()
+        if resolved == 0:
+            detail = (
+                f"none of the {raw} EXCHG itemvalues parsed as an integer exchange code"
+                if raw
+                else "the sec_history sources contain no EXCHG rows"
+            )
+            raise RuntimeError(
+                "__exchg_history is empty; point-in-time exchange resolution would "
+                f"silently fall back to current headers ({detail})"
+            )
+        out = (paths.interim_dir / "raw_data_dfs" / "__exchg_history.parquet").as_posix()
+        con.execute(f"COPY __exchg_history TO '{out}' (FORMAT PARQUET)")
 
-    con.table("__prihistrow").to_parquet(
-        paths.interim_dir / "raw_data_dfs" / "__prihistrow.parquet"
+
+def carry_fx_over_weekend_end(fx: pl.DataFrame, end_date: date) -> pl.DataFrame:
+    """
+    Description:
+        Give a Saturday/Sunday that ends the build window the latest rate when the feed has not
+        delivered it yet. S&P publishes weekend rates as copies of Friday's but delivers them
+        only with Monday's, so a build on the 1st after a month ending on a weekend finds no
+        rate for the month end, the date accounting values are converted at
+        (convert_raw_vars_to_usd).
+
+    Steps:
+        1) Take each currency's latest observation on or before end_date.
+        2) Keep it when its rate is finite and positive and every day after it through
+           end_date (one or two days) is a Saturday or Sunday.
+        3) Append one row per such day with that rate. Delivered rows are never replaced:
+           the latest observation is later than any delivered day up to end_date.
+
+    Output:
+        DataFrame with the columns of fx and the missing weekend days appended.
+    """
+    latest = (
+        fx.filter(pl.col("datadate") <= end_date)
+        .sort(["curcdd", "datadate"])
+        .group_by("curcdd")
+        .agg(pl.col("datadate").last(), pl.col("fx").last())
     )
-    con.table("__prihistusa").to_parquet(
-        paths.interim_dir / "raw_data_dfs" / "__prihistusa.parquet"
+    rate = pl.col("fx").cast(pl.Float64)
+    weekend = (
+        latest.filter(
+            rate.is_finite()
+            & (rate > 0)
+            & (pl.lit(end_date) - pl.col("datadate")).dt.total_days().is_between(1, 2)
+        )
+        .with_columns(
+            datadate=pl.date_ranges(pl.col("datadate").dt.offset_by("1d"), pl.lit(end_date))
+        )
+        .filter(pl.col("datadate").list.eval(pl.element().dt.weekday() >= 6).list.all())
+        .explode("datadate")
+        .select(fx.columns)
     )
-    con.table("__prihistcan").to_parquet(
-        paths.interim_dir / "raw_data_dfs" / "__prihistcan.parquet"
-    )
-    con.disconnect()
+    return pl.concat([fx, weekend])
 
 
-def gen_fx1(paths: DataPaths):
+def gen_fx1(paths: DataPaths, end_date: date | None = None) -> None:
     """
     Description:
         Build daily FX (to USD) series per currency using Compustat daily exchange rates.
 
     Steps:
-        1) Load comp_exrt_dly into DuckDB.
-        2) Join table to itself on (fromcurd, datadate) with fromcurd='GBP' and b.tocurd='USD'.
+        1) Read comp_exrt_dly in place with DuckDB.
+        2) Join it to itself on (fromcurd, datadate) with fromcurd='GBP' and b.tocurd='USD'.
         3) Compute fx = b.exratd / a.exratd, label a.tocurd as curcdd.
         4) DISTINCT rows and write out.
+        5) With end_date, carry each currency's latest rate over a Saturday/Sunday that ends
+           the build window and is not delivered yet (carry_fx_over_weekend_end).
 
     Output:
         Parquet: raw_data_dfs/__fx1.parquet (curcdd, datadate, fx to USD).
     """
-    con = ibis.duckdb.connect(threads=os.cpu_count())
-    con.create_table(
-        "comp_exrt_dly", con.read_parquet(paths.raw_tables_dir / "comp_exrt_dly.parquet")
+    exrt = (paths.raw_tables_dir / "comp_exrt_dly.parquet").as_posix()
+    out = (paths.interim_dir / "raw_data_dfs" / "__fx1.parquet").as_posix()
+    with _duckdb_connect(paths) as con:
+        con.execute(f"""
+        COPY (
+            SELECT DISTINCT
+            a.tocurd AS curcdd,
+            a.datadate,
+            b.exratd / a.exratd AS fx
+            FROM read_parquet('{exrt}') AS a
+            JOIN read_parquet('{exrt}') AS b
+            ON a.fromcurd = b.fromcurd
+            AND a.datadate = b.datadate
+            WHERE a.fromcurd = 'GBP'
+            AND b.tocurd  = 'USD'
+        ) TO '{out}' (FORMAT PARQUET)
+        """)
+    if end_date is not None:
+        carry_fx_over_weekend_end(pl.read_parquet(out), end_date).write_parquet(out)
+
+
+def _record_ff_snapshot(paths: DataPaths) -> None:
+    """Persist the exact FF/RF input identity used by this pipeline run."""
+    source_path = paths.raw_tables_dir / "ff_factors_monthly.parquet"
+    digest = hashlib.sha256()
+    with source_path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    factors = pl.read_parquet(source_path, columns=["date", "rf"]).sort("date")
+    latest = factors.tail(1)
+    manifest = {
+        "source": "ff.factors_monthly",
+        "sha256": digest.hexdigest(),
+        "bytes": source_path.stat().st_size,
+        "row_count": factors.height,
+        "min_date": str(factors["date"].min()) if factors.height else None,
+        "max_date": str(factors["date"].max()) if factors.height else None,
+        "latest_rf": float(latest["rf"][0])
+        if latest.height and latest["rf"][0] is not None
+        else None,
+    }
+    manifest_path = paths.base_dir / "source_snapshot_manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
     )
-    con.raw_sql("""
-    CREATE TABLE __fx1 AS
-    SELECT DISTINCT
-    a.tocurd AS curcdd,
-    a.datadate,
-    b.exratd / a.exratd AS fx
-    FROM comp_exrt_dly AS a
-    JOIN comp_exrt_dly AS b
-    ON a.fromcurd = b.fromcurd
-    AND a.datadate = b.datadate
-    WHERE a.fromcurd = 'GBP'
-    AND b.tocurd  = 'USD';
-    """)
-    con.table("__fx1").to_parquet(paths.interim_dir / "raw_data_dfs" / "__fx1.parquet")
-    con.disconnect()
+    monitor = get_active_monitor()
+    if monitor is not None:
+        monitor.note(
+            "FF snapshot "
+            f"max_date={manifest['max_date']} latest_rf={manifest['latest_rf']} "
+            f"sha256={manifest['sha256']}"
+        )
 
 
 @measure_time
-def gen_raw_data_dfs(paths: DataPaths):
+def gen_raw_data_dfs(paths: DataPaths, bypass_crsp: bool = False, end_date: date | None = None):
     """
     Description:
         Generate a suite of “raw data” helper Parquet files from Compustat/CRSP sources.
 
     Steps:
-        1) Call gen_firmshares(), gen_prihist_files(), gen_fx1().
+        1) Call gen_firmshares(), gen_prihist_files(), gen_fx1() (with the build's end_date,
+        for an undelivered weekend at the end of the window).
         2) Derive SIC/NAICS (NA & Global), GICS (NA & Global), delist files (CRSP m/d),
         security info (NA & Global), T-bill return, FF monthly factors, exchange code map,
         exchange→country map, company headers (NA+Global), and CRSP security files (m & d).
-        3) Call build_mcti() to derive the CRSP 30-Year Treasury index table.
+        3) Call build_mcti() to derive the CRSP 30-day T-bill return table.
         4) Call aug_msf_v2() to augment the monthly CRSP file with daily high/low prices.
         5) Standardize types/columns, sort/deduplicate where needed.
         6) Write all to raw_data_dfs/*.parquet.
+
+    When ``bypass_crsp`` is True, all CRSP-derived helper files (permno0,
+    crsp_*sedelist, crsp_mcti_t30ret, the augmented CRSP monthly file, and the
+    CRSP security files) are skipped, since the dataset is built from Compustat
+    only. See config.BYPASS_CRSP.
 
     Output:
         Multiple helper Parquets under raw_data_dfs/ used in later pipelines.
@@ -426,50 +744,56 @@ def gen_raw_data_dfs(paths: DataPaths):
     collect_and_write(sic_naics_na, paths.interim_dir / "raw_data_dfs" / "sic_naics_na.parquet")
     sic_naics_gl = sic_naics_aux(paths.raw_tables_dir / "comp_g_funda.parquet")
     collect_and_write(sic_naics_gl, paths.interim_dir / "raw_data_dfs" / "sic_naics_gl.parquet")
-    permno0 = (
-        pl.scan_parquet(paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
-        .select(
-            [
-                col("permno").cast(pl.Int64),
-                col("permco").cast(pl.Int64),
-                "secinfostartdt",
-                "secinfoenddt",
-                col("siccd").cast(pl.Int64).alias("sic"),
-                col("naics").cast(pl.Int64),
-            ]
+    if not bypass_crsp:
+        permno0 = (
+            pl.scan_parquet(paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
+            .select(
+                [
+                    col("permno").cast(pl.Int64),
+                    col("permco").cast(pl.Int64),
+                    "secinfostartdt",
+                    "secinfoenddt",
+                    col("siccd").cast(pl.Int64).alias("sic"),
+                    col("naics").cast(pl.Int64),
+                ]
+            )
+            .unique()
+            .sort(["permno", "secinfostartdt", "secinfoenddt"])
         )
-        .unique()
-        .sort(["permno", "secinfostartdt", "secinfoenddt"])
-    )
-    collect_and_write(permno0, paths.interim_dir / "raw_data_dfs" / "permno0.parquet")
+        collect_and_write(permno0, paths.interim_dir / "raw_data_dfs" / "permno0.parquet")
     comp_hgics_na = comp_hgics_aux(paths.raw_tables_dir / "comp_co_hgic.parquet")
     collect_and_write(comp_hgics_na, paths.interim_dir / "raw_data_dfs" / "comp_hgics_na.parquet")
     comp_hgics_gl = comp_hgics_aux(paths.raw_tables_dir / "comp_g_co_hgic.parquet")
     collect_and_write(comp_hgics_gl, paths.interim_dir / "raw_data_dfs" / "comp_hgics_gl.parquet")
-    crsp_dsedelist = pl.scan_parquet(paths.raw_tables_dir / "crsp_stkdelists.parquet").select(
-        [
-            "delret",
-            "delactiontype",
-            "delstatustype",
-            "delreasontype",
-            "delpaymenttype",
-            col("permno").cast(pl.Int64),
-            "delistingdt",
-        ]
-    )
-    collect_and_write(crsp_dsedelist, paths.interim_dir / "raw_data_dfs" / "crsp_dsedelist.parquet")
-    crsp_msedelist = pl.scan_parquet(paths.raw_tables_dir / "crsp_stkdelists.parquet").select(
-        [
-            "delret",
-            "delactiontype",
-            "delstatustype",
-            "delreasontype",
-            "delpaymenttype",
-            col("permno").cast(pl.Int64),
-            "delistingdt",
-        ]
-    )
-    collect_and_write(crsp_msedelist, paths.interim_dir / "raw_data_dfs" / "crsp_msedelist.parquet")
+    if not bypass_crsp:
+        crsp_dsedelist = pl.scan_parquet(paths.raw_tables_dir / "crsp_stkdelists.parquet").select(
+            [
+                "delret",
+                "delactiontype",
+                "delstatustype",
+                "delreasontype",
+                "delpaymenttype",
+                col("permno").cast(pl.Int64),
+                "delistingdt",
+            ]
+        )
+        collect_and_write(
+            crsp_dsedelist, paths.interim_dir / "raw_data_dfs" / "crsp_dsedelist.parquet"
+        )
+        crsp_msedelist = pl.scan_parquet(paths.raw_tables_dir / "crsp_stkdelists.parquet").select(
+            [
+                "delret",
+                "delactiontype",
+                "delstatustype",
+                "delreasontype",
+                "delpaymenttype",
+                col("permno").cast(pl.Int64),
+                "delistingdt",
+            ]
+        )
+        collect_and_write(
+            crsp_msedelist, paths.interim_dir / "raw_data_dfs" / "crsp_msedelist.parquet"
+        )
     __sec_info = pl.concat(
         [
             sec_info_aux(paths.raw_tables_dir / "comp_security.parquet"),
@@ -477,19 +801,28 @@ def gen_raw_data_dfs(paths: DataPaths):
         ]
     )
     collect_and_write(__sec_info, paths.interim_dir / "raw_data_dfs" / "__sec_info.parquet")
-    build_mcti(paths)
-    crsp_mcti_t30ret = pl.scan_parquet(
-        paths.interim_dir / "raw_data_dfs" / "crsp_mcti.parquet"
-    ).select(["caldt", "t30ret"])
-    collect_and_write(
-        crsp_mcti_t30ret, paths.interim_dir / "raw_data_dfs" / "crsp_mcti_t30ret.parquet"
-    )
+    if not bypass_crsp:
+        build_mcti(paths)
+        # Float64 for the same reason as rf below: t30ret is divided by the
+        # daily scale and must not inherit a decimal operand's scale.
+        crsp_mcti_t30ret = pl.scan_parquet(
+            paths.interim_dir / "raw_data_dfs" / "crsp_mcti.parquet"
+        ).select([col("caldt"), col("t30ret").cast(pl.Float64)])
+        collect_and_write(
+            crsp_mcti_t30ret, paths.interim_dir / "raw_data_dfs" / "crsp_mcti_t30ret.parquet"
+        )
+    # Cast rf out of the source DECIMAL(7,5). Decimal arithmetic keeps the
+    # operand's scale, so the daily `rf / 21` would round 0.00014761904 to
+    # 0.00015 — a 1.6% overstatement of the daily risk-free rate applied to
+    # every daily excess return, while the monthly path (scale 1, no division)
+    # stayed exact. The two disagreed in the same output.
     ff_factors_monthly = pl.scan_parquet(
         paths.raw_tables_dir / "ff_factors_monthly.parquet"
-    ).select(["date", "rf"])
+    ).select([col("date"), col("rf").cast(pl.Float64)])
     collect_and_write(
         ff_factors_monthly, paths.interim_dir / "raw_data_dfs" / "ff_factors_monthly.parquet"
     )
+    _record_ff_snapshot(paths)
     comp_r_ex_codes = pl.scan_parquet(paths.raw_tables_dir / "comp_r_ex_codes.parquet").select(
         ["exchgdesc", "exchgcd"]
     )
@@ -503,16 +836,13 @@ def gen_raw_data_dfs(paths: DataPaths):
         ]
     )
     collect_and_write(__ex_country1, paths.interim_dir / "raw_data_dfs" / "__ex_country1.parquet")
-    header_aux(
-        paths.raw_tables_dir / "comp_company.parquet",
-        paths.raw_tables_dir / "comp_g_company.parquet",
-        paths.interim_dir / "raw_data_dfs" / "__header.parquet",
-    )
+    header_aux(paths)
     gen_prihist_files(paths)
-    gen_fx1(paths)
-    aug_msf_v2(paths)
-    gen_crsp_sf(paths, "m").to_parquet(paths.interim_dir / "raw_data_dfs" / "__crsp_sf_m.parquet")
-    gen_crsp_sf(paths, "d").to_parquet(paths.interim_dir / "raw_data_dfs" / "__crsp_sf_d.parquet")
+    gen_fx1(paths, end_date)
+    if not bypass_crsp:
+        aug_msf_v2(paths)
+        gen_crsp_sf(paths, "m")
+        gen_crsp_sf(paths, "d")
 
 
 def gen_crsp_sf(paths: DataPaths, freq):
@@ -521,165 +851,101 @@ def gen_crsp_sf(paths: DataPaths, freq):
         Build CRSP security file enriched with names and CCM link history (monthly or daily).
 
     Steps:
-        1) Load crsp_{freq}sf, crsp_{freq}senames, and ccmxpf_lnkhist into Ibis.
+        1) Read crsp_{freq}sf, crsp_stksecurityinfohist, and ccmxpf_lnkhist in place with DuckDB.
         2) Join SF to SENAMES on permno with date in [secinfostartdt, secinfoenddt].
         3) Join to CCM link history on permno and link date window, linktype in {LC, LU, LS}.
         4) Compute fields: bidask flag, abs(prc), shrout (thousands), ME, prc_high/low (valid only if prc>0),
         main exchange flag, and carry identifiers.
-        5) Select standardized columns and return the Ibis table.
+        5) Select standardized columns and write them.
 
     Output:
-        Ibis table (not written) with standardized CRSP {m|d} security fields.
+        Writes raw_data_dfs/__crsp_sf_{freq}.parquet with standardized CRSP {m|d} security fields.
     """
-    con = ibis.duckdb.connect(threads=os.cpu_count())
+    # CIZ name mapping by frequency: column prefix, high/low price columns, open/close prices
     if freq == "m":
-        sf = con.read_parquet(paths.interim_dir / "raw_data_dfs" / "crsp_msf_v2_aug.parquet")
+        sf = paths.interim_dir / "raw_data_dfs" / "crsp_msf_v2_aug.parquet"
+        p, high, low = "mth", "mthaskhi", "mthbidlo"
+        prc_open = prc_close = "NULL"
     elif freq == "d":
-        sf = con.read_parquet(paths.raw_tables_dir / "crsp_dsf_v2.parquet")
+        sf = paths.raw_tables_dir / "crsp_dsf_v2.parquet"
+        p, high, low = "dly", "dlyhigh", "dlylow"
+        prc_open = "CASE WHEN s.dlyprc > 0 AND s.dlyopen > 0 THEN s.dlyopen END"
+        prc_close = "CASE WHEN s.dlyprc > 0 AND s.dlyclose > 0 THEN s.dlyclose END"
     else:
         raise ValueError(f"Unknown freq: {freq}")
-    senames = con.read_parquet(paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
-    ccmxpf_lnkhist = con.read_parquet(paths.raw_tables_dir / "crsp_ccmxpf_lnkhist.parquet")
-
-    # ---------- CIZ name mapping by frequency ----------
-    if freq == "m":
-        date_expr = sf.mthcaldt.cast("date")
-        prc_expr = sf.mthprc
-        prcflg_expr = sf.mthprcflg
-        ret_expr = sf.mthret
-        retx_expr = sf.mthretx
-        vol_expr = sf.mthvol
-        prcflg_expr = sf.mthprcflg
-        cfacshr_expr = sf.mthcumfacshr
-        askhi_expr = sf.mthaskhi
-        bidlo_expr = sf.mthbidlo
-    else:  # freq == "d", validated above
-        date_expr = sf.dlycaldt.cast("date")
-        prc_expr = sf.dlyprc
-        prcflg_expr = sf.dlyprcflg
-        ret_expr = sf.dlyret
-        retx_expr = sf.dlyretx
-        vol_expr = sf.dlyvol
-        cfacshr_expr = sf.dlycumfacshr
-        askhi_expr = sf.dlyhigh
-        bidlo_expr = sf.dlylow
-
-    sf_senames_join = sf.join(
-        senames,
-        how="left",
-        predicates=[
-            (sf.permno == senames.permno),
-            (date_expr >= senames.secinfostartdt.cast("date")),
-            (date_expr <= senames.secinfoenddt.cast("date")),
-        ],
-    )
-
-    full_join = sf_senames_join.join(
-        ccmxpf_lnkhist,
-        how="left",
-        predicates=[
-            (sf.permno == ccmxpf_lnkhist.lpermno),
-            ((date_expr >= ccmxpf_lnkhist.linkdt.cast("date")) | ccmxpf_lnkhist.linkdt.isnull()),
-            (
-                (date_expr <= ccmxpf_lnkhist.linkenddt.cast("date"))
-                | ccmxpf_lnkhist.linkenddt.isnull()
-            ),
-            ccmxpf_lnkhist.linktype.isin(["LC", "LU", "LS"]),
-        ],
-    )
-
-    bidask_expr = ibis.cases(
-        (prcflg_expr == "BA", 1),
-        (prcflg_expr == "TR", 0),
-        else_=ibis.null(),
-    ).cast("int32")
-
-    securitytype_expr = sf.securitytype
-    securitysubtype_expr = sf.securitysubtype
-    sharetype_expr = sf.sharetype
-    issuertype_expr = sf.issuertype
-
-    is_common_expr = (
-        (securitytype_expr == "EQTY")
-        & (securitysubtype_expr == "COM")
-        & (sharetype_expr == "NS")
-        & (issuertype_expr.isin(["ACOR", "CORP"]))
-    )
-
-    shrcd_expr = ibis.cases(
-        (is_common_expr, 10),
-        else_=ibis.null(),
-    ).cast("int32")
-
-    primaryexch_expr = sf.primaryexch
-    conditionaltype_expr = sf.conditionaltype
-
-    exch_main_expr = (primaryexch_expr.isin(["A", "N", "Q"]) & (conditionaltype_expr == "RW")).cast(
-        "int32"
-    )
-
-    exchcd_expr = ibis.cases(
-        ((primaryexch_expr == "N") & (conditionaltype_expr == "RW"), 1),
-        ((primaryexch_expr == "A") & (conditionaltype_expr == "RW"), 2),
-        ((primaryexch_expr == "Q") & (conditionaltype_expr == "RW"), 3),
-        else_=ibis.null(),
-    ).cast("int32")
-
-    result = full_join.mutate(
-        date=date_expr,
-        bidask=bidask_expr,
-        prc=prc_expr,
-        shrout=(sf.shrout / 1000),
-        me=(prc_expr * (sf.shrout / 1000)),
-        prc_high=ibis.cases(((prc_expr > 0) & (askhi_expr > 0), askhi_expr), else_=ibis.null()),
-        prc_low=ibis.cases(((prc_expr > 0) & (bidlo_expr > 0), bidlo_expr), else_=ibis.null()),
-        iid=ccmxpf_lnkhist.liid,
-        ret=ret_expr,
-        retx=retx_expr,
-        cfacshr=cfacshr_expr,
-        vol=vol_expr,
-        exchcd=exchcd_expr,
-        exch_main=exch_main_expr,
-        shrcd=shrcd_expr,
-        gvkey=ccmxpf_lnkhist.gvkey,
-    ).select(
-        [
-            "permno",
-            "permco",
-            "date",
-            "bidask",
-            "prc",
-            "shrout",
-            "ret",
-            "retx",
-            "cfacshr",
-            "vol",
-            "prc_high",
-            "prc_low",
-            "exchcd",
-            "gvkey",
-            "iid",
-            "exch_main",
-            "shrcd",
-            "me",
-            "ticker",
-        ]
-    )
-    return result
+    senames = (paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet").as_posix()
+    lnkhist = (paths.raw_tables_dir / "crsp_ccmxpf_lnkhist.parquet").as_posix()
+    out = (paths.interim_dir / "raw_data_dfs" / f"__crsp_sf_{freq}.parquet").as_posix()
+    with _duckdb_connect(paths) as con:
+        con.execute(f"""
+        COPY (
+            SELECT
+                s.permno,
+                s.permco,
+                s.{p}caldt AS date,
+                CAST(CASE WHEN s.{p}prcflg = 'BA' THEN 1 WHEN s.{p}prcflg = 'TR' THEN 0 END AS INTEGER)
+                    AS bidask,
+                s.{p}prc AS prc,
+                {prc_open} AS prc_open,
+                {prc_close} AS prc_close,
+                s.shrout / 1000 AS shrout,
+                s.{p}ret AS ret,
+                s.{p}retx AS retx,
+                s.{p}cumfacshr AS cfacshr,
+                s.{p}vol AS vol,
+                CASE WHEN s.{p}prc > 0 AND s.{high} > 0 THEN s.{high} END AS prc_high,
+                CASE WHEN s.{p}prc > 0 AND s.{low} > 0 THEN s.{low} END AS prc_low,
+                -- MthDelFlg/DlyDelFlg; gates the delisting-return adjustment in prepare_crsp_sf
+                s.{p}delflg AS del_flag,
+                CAST(
+                    s.securitytype = 'EQTY'
+                    AND s.securitysubtype = 'COM'
+                    AND s.sharetype = 'NS'
+                    AND s.issuertype IN ('ACOR', 'CORP')
+                    AS INTEGER
+                ) AS common,
+                s.primaryexch,
+                s.conditionaltype,
+                CAST(s.primaryexch = 'N' AND s.conditionaltype = 'RW' AS INTEGER) AS crsp_nyse,
+                l.gvkey,
+                l.liid AS iid,
+                CAST(s.primaryexch IN ('A', 'N', 'Q') AND s.conditionaltype = 'RW' AS INTEGER)
+                    AS exch_main,
+                s.{p}prc * (s.shrout / 1000) AS me,
+                s.ticker
+            FROM read_parquet('{sf.as_posix()}') AS s
+            -- kept from the SAS code (msenames supplied shrcd/exchcd there); adds no
+            -- columns, and CRSP name records don't overlap, so it adds no rows
+            LEFT JOIN read_parquet('{senames}') AS n
+                ON s.permno = n.permno
+                AND s.{p}caldt >= n.secinfostartdt
+                AND s.{p}caldt <= n.secinfoenddt
+            -- a null link date is open-ended; COALESCE (not OR ... IS NULL) keeps every
+            -- condition a comparison, so DuckDB hash-joins instead of a nested loop
+            LEFT JOIN read_parquet('{lnkhist}') AS l
+                ON s.permno = l.lpermno
+                AND s.{p}caldt >= COALESCE(l.linkdt, DATE '-infinity')
+                AND s.{p}caldt <= COALESCE(l.linkenddt, DATE 'infinity')
+                AND l.linktype IN ('LC', 'LU', 'LS')
+        ) TO '{out}' (FORMAT PARQUET)
+        """)
 
 
-def gen_wrds_connection_info(user, password):
-    return (
-        f"host=wrds-pgdata.wharton.upenn.edu "
-        f"port=9737 dbname=wrds "
-        f"user={user} password={password} sslmode=require"
-    )
+def with_pg_statement_timeout(conninfo: str, timeout_ms: int = 900_000) -> str:
+    """Add a PostgreSQL startup timeout without exposing or reparsing credentials."""
+    if re.search(r"(^|[?&\s])options=", conninfo):
+        return conninfo
+    option = f"-c%20statement_timeout%3D{timeout_ms}"
+    if "://" in conninfo:
+        separator = "&" if "?" in conninfo else "?"
+        return f"{conninfo}{separator}options={option}"
+    return f"{conninfo} options='-c statement_timeout={timeout_ms}'"
 
 
 def get_columns(conn, conninfo, lib, table):
     cols = conn.execute(f"""
         SELECT *
-        FROM postgres_scan('{conninfo}', '{lib}', '{table}')
+        FROM postgres_scan({_sql_literal(conninfo)}, '{lib}', '{table}')
         LIMIT 0
     """).description
     return [c[0] for c in cols]
@@ -702,15 +968,20 @@ def download_wrds_table_attached(
     filename,
     date_column: str | None = None,
     end_date: date | None = None,
+    start_date: date | None = None,
+    selected_columns: tuple[str, ...] | None = None,
 ):
-    """Download a WRDS table using an attached persistent connection."""
+    """Download a WRDS table (or an inclusive date-range slice) via an attached connection.
+
+    When ``start_date``/``end_date`` are given (and the table has a ``date_column``), only rows
+    with ``start_date <= date_column <= end_date`` are downloaded. ``start_date`` enables
+    date-range chunking of large tables across parallel workers.
+    """
     lib, table = table_name.split(".")
     cols = get_columns_attached(duckdb_conn, db_alias, lib, table)
-    projection = build_projection(cols)
+    projection = build_projection(cols, selected_columns)
 
-    where_clause = ""
-    if date_column and end_date:
-        where_clause = f"WHERE {date_column} <= '{end_date}'"
+    where_clause = _where_clause(date_column, start_date, end_date)
 
     duckdb_conn.execute(f"""
         COPY (
@@ -722,7 +993,43 @@ def download_wrds_table_attached(
     """)
 
 
-def build_projection(cols):
+def _where_clause(
+    date_column: str | None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> str:
+    """Build a WHERE clause from optional date bounds."""
+    if not date_column:
+        conditions = []
+    else:
+        conditions = []
+        if start_date:
+            conditions.append(f"{date_column} >= '{start_date}'")
+        if end_date:
+            conditions.append(f"{date_column} <= '{end_date}'")
+    if not conditions:
+        return ""
+    return "WHERE " + " AND ".join(conditions)
+
+
+def _sql_literal(value: str) -> str:
+    """Quote a value as a single-quoted SQL literal."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _pg_ident(value: str) -> str:
+    """Quote a PostgreSQL identifier."""
+    return '"' + value.replace('"', '""') + '"'
+
+
+def build_projection(cols, selected_columns: tuple[str, ...] | None = None):
+    """Build a DuckDB projection, optionally limited to required columns."""
+    if selected_columns is not None:
+        missing = [column for column in selected_columns if column not in cols]
+        if missing:
+            raise RuntimeError(f"Source table is missing required columns: {', '.join(missing)}")
+        return ", ".join(_pg_ident(column) for column in selected_columns)
+
     casts = []
     if "permno" in cols:
         casts.append("TRY_CAST(permno AS BIGINT) AS permno")
@@ -746,51 +1053,1038 @@ def download_wrds_table(
     filename: str,
     date_column: str | None = None,
     end_date: date | None = None,
+    start_date: date | None = None,
+    selected_columns: tuple[str, ...] | None = None,
 ) -> None:
     lib, table = table_name.split(".")
     cols = get_columns(duckdb_conn, conninfo, lib, table)
-    projection = build_projection(cols)
+    projection = build_projection(cols, selected_columns)
 
-    where_clause = ""
-    if date_column and end_date:
-        where_clause = f"WHERE {date_column} <= '{end_date}'"
+    where_clause = _where_clause(date_column, start_date, end_date)
 
     duckdb_conn.execute(f"""
         COPY (
           SELECT {projection}
-          FROM postgres_scan('{conninfo}', '{lib}', '{table}')
+          FROM postgres_scan({_sql_literal(conninfo)}, '{lib}', '{table}')
           {where_clause}
         )
         TO '{filename}' (FORMAT PARQUET);
     """)
 
 
+def load_security_pairs(
+    duckdb_conn: duckdb.DuckDBPyConnection, header_source: Path | str
+) -> list[tuple[str, str]]:
+    """Load the complete distinct security-pair universe from a local header Parquet."""
+    rows = duckdb_conn.execute(f"""
+        SELECT DISTINCT CAST(gvkey AS VARCHAR), CAST(iid AS VARCHAR)
+        FROM read_parquet({_sql_literal(str(header_source))})
+        WHERE gvkey IS NOT NULL AND iid IS NOT NULL
+        ORDER BY 1, 2
+    """).fetchall()
+    return [(str(gvkey).rstrip(), str(iid).rstrip()) for gvkey, iid in rows]
+
+
+@measure_time
+def validate_reusable_raw_data(paths: DataPaths, *, bypass_crsp: bool) -> None:
+    """Reject incomplete raw inputs before a recovery run skips downloading.
+
+    Daily Compustat datasets receive an additional completeness check: their
+    sequential part count must equal the distinct security-pair universe at
+    the downloader's frozen batch size.
+    """
+    required_tables = list(REUSABLE_COMPUSTAT_TABLES)
+    if not bypass_crsp:
+        required_tables.extend(REUSABLE_CRSP_TABLES)
+
+    problems: list[str] = []
+    for table in required_tables:
+        source = paths.raw_table_source(table)
+        if isinstance(source, Path):
+            if not source.is_file() or source.stat().st_size == 0:
+                problems.append(f"missing or empty {source.name}")
+            continue
+
+        parts = sorted(Path(source).parent.glob(Path(source).name))
+        if not parts:
+            problems.append(f"missing parts for {table}")
+        elif any(part.stat().st_size == 0 for part in parts):
+            problems.append(f"empty part for {table}")
+
+    age_anchor = paths.raw_tables_dir / "comp_age_anchor.parquet"
+    if not age_anchor.is_file() or age_anchor.stat().st_size == 0:
+        problems.append(f"missing or empty {age_anchor.name}")
+    elif "comp_dprc_first" not in pl.read_parquet_schema(age_anchor):
+        problems.append(f"{age_anchor.name} predates the first-daily-price anchor; re-download it")
+
+    con = duckdb.connect(":memory:")
+    try:
+        for table, header in DAILY_COMPUSTAT_PAIR_HEADERS.items():
+            header_source = paths.raw_table_source(header)
+            if not isinstance(header_source, Path) or not header_source.is_file():
+                continue
+            pair_count = len(load_security_pairs(con, header_source))
+            expected_count = (pair_count + DAILY_COMPUSTAT_BATCH_SIZE - 1) // (
+                DAILY_COMPUSTAT_BATCH_SIZE
+            )
+            parts_dir = paths.raw_tables_dir / f"{table.replace('.', '_')}_parts"
+            actual_parts = sorted(parts_dir.glob("part-*.parquet"))
+            expected_names = [
+                f"part-{number:06d}.parquet" for number in range(1, expected_count + 1)
+            ]
+            if [part.name for part in actual_parts] != expected_names:
+                problems.append(
+                    f"{table} has {len(actual_parts):,} parts; expected "
+                    f"{expected_count:,} complete sequential parts"
+                )
+    finally:
+        con.close()
+
+    if problems:
+        details = "; ".join(problems)
+        raise RuntimeError("Cannot reuse raw downloads because validation failed: " + details)
+
+
+def _pair_where_clause(
+    pairs: list[tuple[str, str]],
+    date_column: str | None,
+    start_date: date | None,
+    end_date: date | None,
+) -> str:
+    """Build scalar pair predicates that PostgreSQL can push into raw key indexes."""
+    pair_predicate = " OR ".join(
+        f"(gvkey = {_sql_literal(gvkey)} AND iid = {_sql_literal(iid)})" for gvkey, iid in pairs
+    )
+    conditions = [f"({pair_predicate})"]
+    date_filter = _where_clause(date_column, start_date, end_date)
+    if date_filter:
+        conditions.append(date_filter.removeprefix("WHERE "))
+    return "WHERE " + " AND ".join(conditions)
+
+
+@dataclass(frozen=True)
+class _DailyBatchTask:
+    table_name: str
+    projection: str
+    pairs: tuple[tuple[str, str], ...]
+    date_column: str | None
+    start_date: date | None
+    end_date: date | None
+    batch_number: int
+    total_batches: int
+    part_file: Path
+    manifest_file: Path
+
+
+@dataclass(frozen=True)
+class _DailyBatchResult:
+    task: _DailyBatchTask
+    status: str
+    started_at_utc: str
+    duration_seconds: float
+    worker_id: int | None
+    row_count: int
+    bytes_written: int
+    retries: int
+    timeouts: int
+
+
+class _DailyBatchDownloadError(RuntimeError):
+    """Credential-safe daily batch failure propagated from a worker thread."""
+
+
+def _prepare_batch_directory(filename: str) -> Path:
+    """Create or reopen a resumable Parquet-parts directory."""
+    legacy_file = Path(filename)
+    parts_dir = legacy_file.with_name(f"{legacy_file.stem}_parts")
+    legacy_file.unlink(missing_ok=True)
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    for incomplete in parts_dir.glob("incomplete-*.parquet"):
+        incomplete.unlink(missing_ok=True)
+    return parts_dir
+
+
+def _batch_contract(task: _DailyBatchTask) -> dict[str, object]:
+    pairs_payload = json.dumps(task.pairs, separators=(",", ":"), ensure_ascii=True)
+    return {
+        "format_version": 1,
+        "table": task.table_name,
+        "batch_number": task.batch_number,
+        "total_batches": task.total_batches,
+        "pair_count": len(task.pairs),
+        "pairs_sha256": hashlib.sha256(pairs_payload.encode("ascii")).hexdigest(),
+        "projection_sha256": hashlib.sha256(task.projection.encode("utf-8")).hexdigest(),
+        "date_column": task.date_column,
+        "start_date": task.start_date.isoformat() if task.start_date else None,
+        "end_date": task.end_date.isoformat() if task.end_date else None,
+    }
+
+
+def _load_reusable_batch(task: _DailyBatchTask) -> _DailyBatchResult | None:
+    """Return validated atomic-download metadata, or None when it must be rebuilt."""
+    if not task.part_file.is_file() or not task.manifest_file.is_file():
+        return None
+    try:
+        manifest = json.loads(task.manifest_file.read_text(encoding="utf-8"))
+        contract = _batch_contract(task)
+        if any(manifest.get(key) != value for key, value in contract.items()):
+            return None
+        size = task.part_file.stat().st_size
+        if size < 8 or manifest.get("bytes_written") != size:
+            return None
+        with task.part_file.open("rb") as handle:
+            if handle.read(4) != b"PAR1":
+                return None
+            handle.seek(-4, os.SEEK_END)
+            if handle.read(4) != b"PAR1":
+                return None
+        row_count = int(manifest["row_count"])
+        if row_count < 0:
+            return None
+        observed_rows = pl.scan_parquet(task.part_file).select(pl.len()).collect().item()
+        if observed_rows != row_count:
+            return None
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        json.JSONDecodeError,
+        pl.exceptions.PolarsError,
+    ):
+        return None
+    return _DailyBatchResult(
+        task=task,
+        status="reused",
+        started_at_utc=datetime.now(UTC).isoformat(),
+        duration_seconds=0.0,
+        worker_id=None,
+        row_count=row_count,
+        bytes_written=size,
+        retries=0,
+        timeouts=0,
+    )
+
+
+def _write_batch_manifest(task: _DailyBatchTask, result: _DailyBatchResult) -> None:
+    payload = {
+        **_batch_contract(task),
+        "row_count": result.row_count,
+        "bytes_written": result.bytes_written,
+        "retries": result.retries,
+        "timeouts": result.timeouts,
+        "completed_at_utc": datetime.now(UTC).isoformat(),
+    }
+    temporary = task.manifest_file.with_suffix(".manifest.json.tmp")
+    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, task.manifest_file)
+
+
+def _build_daily_batch_query(task: _DailyBatchTask, relation: str) -> str:
+    return "\nUNION ALL\n".join(
+        f"""SELECT {task.projection}
+          FROM {relation}
+          {_pair_where_clause([pair], task.date_column, task.start_date, task.end_date)}"""
+        for pair in task.pairs
+    )
+
+
+def _parquet_row_count(connection: duckdb.DuckDBPyConnection, path: Path) -> int:
+    result = connection.execute(
+        f"SELECT COUNT(*) FROM read_parquet({_sql_literal(str(path))})"
+    ).fetchone()
+    if result is None:
+        raise RuntimeError(f"Could not read completed Parquet metadata for {path.name}")
+    return int(result[0])
+
+
+def _record_single_table_download(
+    connection: duckdb.DuckDBPyConnection,
+    table_name: str,
+    filename: str,
+    *,
+    started_at_utc: str,
+    started_monotonic: float,
+    retries: int = 0,
+    timeouts: int = 0,
+) -> None:
+    """Record one non-batched table after its Parquet file is durable."""
+    path = Path(filename)
+    if not path.is_file():
+        return  # mocked/unit-test download
+    duration = time.monotonic() - started_monotonic
+    bytes_written = path.stat().st_size
+    try:
+        row_count = _parquet_row_count(connection, path)
+    except Exception as error:
+        row_count = 0
+        _report_progress(
+            f"download telemetry row count failed for {table_name} "
+            f"error_type={type(error).__name__}"
+        )
+    monitor = get_active_monitor()
+    if monitor is not None:
+        monitor.record_download(
+            event_type="table",
+            table=table_name,
+            status="completed",
+            started_at_utc=started_at_utc,
+            duration_seconds=duration,
+            row_count=row_count,
+            bytes_written=bytes_written,
+            retries=retries,
+            timeouts=timeouts,
+            table_completion_percent=100.0,
+            overall_completion_percent=100.0,
+        )
+    _report_progress(
+        f"completed {table_name} table rows={row_count:,} "
+        f"size_mib={bytes_written / (1024**2):.1f} duration={duration:.1f}s "
+        f"retries={retries} timeouts={timeouts}"
+    )
+
+
+def _record_table_download_failure(
+    table_name: str,
+    *,
+    started_at_utc: str,
+    started_monotonic: float,
+    error: BaseException,
+    retries: int = 0,
+    timeouts: int = 0,
+) -> None:
+    """Record a credential-safe failed table event before propagating it."""
+    monitor = get_active_monitor()
+    if monitor is None:
+        return
+    monitor.record_download(
+        event_type="table",
+        table=table_name,
+        status="failed",
+        started_at_utc=started_at_utc,
+        duration_seconds=time.monotonic() - started_monotonic,
+        retries=retries,
+        timeouts=timeouts,
+        error_type=type(error).__name__,
+    )
+
+
+def _is_timeout_error(error: BaseException) -> bool:
+    text = f"{type(error).__name__} {error}".lower()
+    return "timeout" in text or "timed out" in text or "canceling statement" in text
+
+
+def _download_daily_batch_once(
+    connection: duckdb.DuckDBPyConnection,
+    relation: str,
+    task: _DailyBatchTask,
+    worker_id: int,
+    retry_number: int,
+    prior_timeouts: int,
+) -> _DailyBatchResult:
+    started_at = datetime.now(UTC).isoformat()
+    started = time.monotonic()
+    temporary = task.part_file.with_name(
+        f"incomplete-{task.batch_number:06d}-worker-{worker_id}-try-{retry_number}.parquet"
+    )
+    temporary.unlink(missing_ok=True)
+    batch_query = _build_daily_batch_query(task, relation)
+    connection.execute(f"""
+        COPY (
+          {batch_query}
+        )
+        TO {_sql_literal(str(temporary))} (FORMAT PARQUET);
+    """)
+    row_count = _parquet_row_count(connection, temporary)
+    bytes_written = temporary.stat().st_size
+    os.replace(temporary, task.part_file)
+    result = _DailyBatchResult(
+        task=task,
+        status="completed",
+        started_at_utc=started_at,
+        duration_seconds=time.monotonic() - started,
+        worker_id=worker_id,
+        row_count=row_count,
+        bytes_written=bytes_written,
+        retries=retry_number,
+        timeouts=prior_timeouts,
+    )
+    _write_batch_manifest(task, result)
+    return result
+
+
+def _make_daily_batch_tasks(
+    table_name: str,
+    projection: str,
+    pairs: list[tuple[str, str]],
+    filename: str,
+    date_column: str | None,
+    start_date: date | None,
+    end_date: date | None,
+    batch_size: int,
+) -> list[_DailyBatchTask]:
+    if not pairs:
+        raise RuntimeError(f"No security pairs were found for {table_name}")
+    parts_dir = _prepare_batch_directory(filename)
+    total_batches = (len(pairs) + batch_size - 1) // batch_size
+    tasks: list[_DailyBatchTask] = []
+    for offset in range(0, len(pairs), batch_size):
+        batch_number = offset // batch_size + 1
+        tasks.append(
+            _DailyBatchTask(
+                table_name=table_name,
+                projection=projection,
+                pairs=tuple(pairs[offset : offset + batch_size]),
+                date_column=date_column,
+                start_date=start_date,
+                end_date=end_date,
+                batch_number=batch_number,
+                total_batches=total_batches,
+                part_file=parts_dir / f"part-{batch_number:06d}.parquet",
+                manifest_file=parts_dir / f"part-{batch_number:06d}.manifest.json",
+            )
+        )
+
+    expected = {task.part_file.name for task in tasks} | {task.manifest_file.name for task in tasks}
+    for stale in parts_dir.iterdir():
+        if (
+            stale.is_file()
+            and (stale.name.startswith("part-") or stale.name.startswith("incomplete-"))
+            and stale.name not in expected
+        ):
+            stale.unlink(missing_ok=True)
+    return tasks
+
+
+def _record_download_result(
+    result: _DailyBatchResult,
+    *,
+    monitor,
+    completed_batches: int,
+    table_completed_batches: int,
+    overall_total_batches: int,
+) -> None:
+    task = result.task
+    table_percent = table_completed_batches / task.total_batches * 100
+    overall_percent = completed_batches / overall_total_batches * 100
+    if monitor is not None:
+        monitor.record_download(
+            event_type="batch",
+            table=task.table_name,
+            status=result.status,
+            started_at_utc=result.started_at_utc,
+            duration_seconds=result.duration_seconds,
+            batch_number=task.batch_number,
+            total_batches=task.total_batches,
+            worker_id=result.worker_id,
+            pair_count=len(task.pairs),
+            row_count=result.row_count,
+            bytes_written=result.bytes_written,
+            retries=result.retries,
+            timeouts=result.timeouts,
+            completed_batches=table_completed_batches,
+            table_completion_percent=table_percent,
+            overall_completion_percent=overall_percent,
+        )
+    message = (
+        f"{result.status} {task.table_name} batch {task.batch_number:,}/"
+        f"{task.total_batches:,} worker={result.worker_id or 0} pairs={len(task.pairs):,} "
+        f"rows={result.row_count:,} size_mib={result.bytes_written / (1024**2):.1f} "
+        f"duration={result.duration_seconds:.1f}s retries={result.retries} "
+        f"timeouts={result.timeouts} table_complete={table_percent:.1f}% "
+        f"overall_complete={overall_percent:.1f}%"
+    )
+    if monitor is not None:
+        monitor.note(message)
+    else:
+        print(message, flush=True)
+
+
+def _download_pair_batches(
+    duckdb_conn: duckdb.DuckDBPyConnection,
+    relation: str,
+    projection: str,
+    pairs: list[tuple[str, str]],
+    filename: str,
+    date_column: str | None,
+    start_date: date | None,
+    end_date: date | None,
+    batch_size: int,
+    *,
+    table_name: str | None = None,
+) -> None:
+    """Copy one table's pair-filtered batches serially with atomic resume metadata."""
+    resolved_table_name = table_name or ".".join(relation.split(".")[-2:])
+    tasks = _make_daily_batch_tasks(
+        resolved_table_name,
+        projection,
+        pairs,
+        filename,
+        date_column,
+        start_date,
+        end_date,
+        batch_size,
+    )
+    monitor = get_active_monitor()
+    table_started_at = datetime.now(UTC).isoformat()
+    table_started = time.monotonic()
+    table_results: list[_DailyBatchResult] = []
+    for completed, task in enumerate(tasks, start=1):
+        result = _load_reusable_batch(task)
+        if result is None:
+            result = _download_daily_batch_once(
+                duckdb_conn, relation, task, worker_id=1, retry_number=0, prior_timeouts=0
+            )
+        table_results.append(result)
+        _record_download_result(
+            result,
+            monitor=monitor,
+            completed_batches=completed,
+            table_completed_batches=completed,
+            overall_total_batches=len(tasks),
+        )
+    monitor = get_active_monitor()
+    if monitor is not None:
+        monitor.record_download(
+            event_type="table",
+            table=resolved_table_name,
+            status="completed",
+            started_at_utc=table_started_at,
+            duration_seconds=time.monotonic() - table_started,
+            pair_count=len(pairs),
+            row_count=sum(result.row_count for result in table_results),
+            bytes_written=sum(result.bytes_written for result in table_results),
+            retries=sum(result.retries for result in table_results),
+            timeouts=sum(result.timeouts for result in table_results),
+            completed_batches=len(table_results),
+            table_completion_percent=100.0,
+            overall_completion_percent=100.0,
+        )
+
+
+def download_wrds_daily_table_batched_attached(
+    duckdb_conn: duckdb.DuckDBPyConnection,
+    db_alias: str,
+    table_name: str,
+    filename: str,
+    pairs: list[tuple[str, str]],
+    selected_columns: tuple[str, ...],
+    date_column: str = "datadate",
+    start_date: date | None = None,
+    end_date: date | None = None,
+    batch_size: int = DAILY_COMPUSTAT_BATCH_SIZE,
+) -> None:
+    """Download a daily Compustat view in pair-indexed batches via ATTACH."""
+    lib, table = table_name.split(".")
+    cols = get_columns_attached(duckdb_conn, db_alias, lib, table)
+    projection = build_projection(cols, selected_columns)
+    _download_pair_batches(
+        duckdb_conn,
+        f"{db_alias}.{lib}.{table}",
+        projection,
+        pairs,
+        filename,
+        date_column,
+        start_date,
+        end_date,
+        batch_size,
+        table_name=table_name,
+    )
+
+
+def download_wrds_daily_table_batched(
+    conninfo: str,
+    duckdb_conn: duckdb.DuckDBPyConnection,
+    table_name: str,
+    filename: str,
+    pairs: list[tuple[str, str]],
+    selected_columns: tuple[str, ...],
+    date_column: str = "datadate",
+    start_date: date | None = None,
+    end_date: date | None = None,
+    batch_size: int = DAILY_COMPUSTAT_BATCH_SIZE,
+) -> None:
+    """Download a daily Compustat view in pair-indexed postgres_scan batches."""
+    lib, table = table_name.split(".")
+    cols = get_columns(duckdb_conn, conninfo, lib, table)
+    projection = build_projection(cols, selected_columns)
+    relation = (
+        f"postgres_scan({_sql_literal(conninfo)}, {_sql_literal(lib)}, {_sql_literal(table)})"
+    )
+    _download_pair_batches(
+        duckdb_conn,
+        relation,
+        projection,
+        pairs,
+        filename,
+        date_column,
+        start_date,
+        end_date,
+        batch_size,
+        table_name=table_name,
+    )
+
+
+def _open_daily_worker_connection(
+    conninfo: str, worker_id: int
+) -> tuple[duckdb.DuckDBPyConnection, str]:
+    """Open one isolated DuckDB/PostgreSQL connection for a download worker."""
+    connection = duckdb.connect(":memory:")
+    alias = f"daily_source_w{worker_id}"
+    try:
+        connection.execute("LOAD postgres")
+        connection.execute(f"ATTACH {_sql_literal(conninfo)} AS {alias} (TYPE postgres, READ_ONLY)")
+    except Exception:
+        connection.close()
+        raise
+    return connection, alias
+
+
+def download_wrds_daily_tables_parallel(
+    conninfo: str,
+    planning_connection: duckdb.DuckDBPyConnection,
+    paths: DataPaths,
+    table_names: tuple[str, ...],
+    date_columns: dict[str, str],
+    *,
+    start_date: date | None,
+    end_date: date | None,
+    worker_count: int,
+    planning_db_alias: str | None = None,
+    batch_size: int = DAILY_COMPUSTAT_BATCH_SIZE,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """Download SECD/G_SECD through one shared, bounded worker queue.
+
+    Every worker owns one DuckDB connection and one PostgreSQL attachment. Tasks
+    from both daily tables are interleaved, written atomically, and skipped only
+    when their manifest exactly matches the current pair/date/projection contract.
+    Setting ``cancel_event`` makes workers stop pulling batches; completed batches
+    keep their manifests and are reused on the next run.
+    """
+    if not 1 <= worker_count <= MAX_DAILY_COMPUSTAT_DOWNLOAD_WORKERS:
+        raise ValueError(
+            "daily Compustat download workers must be between 1 and "
+            f"{MAX_DAILY_COMPUSTAT_DOWNLOAD_WORKERS}"
+        )
+
+    table_tasks: dict[str, list[_DailyBatchTask]] = {}
+    table_pair_counts: dict[str, int] = {}
+    for table_name in table_names:
+        lib, table = table_name.split(".")
+        if planning_db_alias is None:
+            columns = get_columns(planning_connection, conninfo, lib, table)
+        else:
+            columns = get_columns_attached(planning_connection, planning_db_alias, lib, table)
+        selected_columns = LARGE_COMPUSTAT_COLUMNS[table_name]
+        projection = build_projection(columns, selected_columns)
+        header = DAILY_COMPUSTAT_PAIR_HEADERS[table_name]
+        pairs = load_security_pairs(planning_connection, paths.raw_table_source(header))
+        table_pair_counts[table_name] = len(pairs)
+        filename = str(paths.raw_tables_dir / f"{table_name.replace('.', '_')}.parquet")
+        table_tasks[table_name] = _make_daily_batch_tasks(
+            table_name,
+            projection,
+            pairs,
+            filename,
+            date_columns[table_name],
+            start_date,
+            end_date,
+            batch_size,
+        )
+
+    interleaved: list[_DailyBatchTask] = []
+    for group in itertools.zip_longest(*(table_tasks[name] for name in table_names)):
+        interleaved.extend(task for task in group if task is not None)
+
+    monitor = get_active_monitor()
+    total_batches = len(interleaved)
+    completed_batches = 0
+    completed_by_table = dict.fromkeys(table_names, 0)
+    results_by_table: dict[str, list[_DailyBatchResult]] = {name: [] for name in table_names}
+    progress_lock = threading.Lock()
+    pending: queue.Queue[_DailyBatchTask] = queue.Queue()
+    table_started = {name: time.monotonic() for name in table_names}
+    table_started_at = {name: datetime.now(UTC).isoformat() for name in table_names}
+
+    def accept_result(result: _DailyBatchResult) -> None:
+        nonlocal completed_batches
+        with progress_lock:
+            completed_batches += 1
+            completed_by_table[result.task.table_name] += 1
+            results_by_table[result.task.table_name].append(result)
+            _record_download_result(
+                result,
+                monitor=monitor,
+                completed_batches=completed_batches,
+                table_completed_batches=completed_by_table[result.task.table_name],
+                overall_total_batches=total_batches,
+            )
+
+    for task in interleaved:
+        reusable = _load_reusable_batch(task)
+        if reusable is None:
+            pending.put(task)
+        else:
+            accept_result(reusable)
+
+    if pending.empty():
+        if monitor is not None:
+            monitor.note("reused every completed daily Compustat batch")
+    else:
+        errors: queue.Queue[_DailyBatchDownloadError] = queue.Queue()
+        stop_event = cancel_event if cancel_event is not None else threading.Event()
+
+        def worker(worker_id: int) -> None:
+            connection: duckdb.DuckDBPyConnection | None = None
+            alias = ""
+            try:
+                while not stop_event.is_set():
+                    try:
+                        task = pending.get_nowait()
+                    except queue.Empty:
+                        return
+                    retry_number = 0
+                    timeouts = 0
+                    while retry_number <= DAILY_COMPUSTAT_BATCH_MAX_RETRIES:
+                        attempt_started_at = datetime.now(UTC).isoformat()
+                        attempt_started = time.monotonic()
+                        try:
+                            if connection is None:
+                                connection, alias = _open_daily_worker_connection(
+                                    conninfo, worker_id
+                                )
+                            relation = f"{alias}.{task.table_name}"
+                            result = _download_daily_batch_once(
+                                connection,
+                                relation,
+                                task,
+                                worker_id,
+                                retry_number,
+                                timeouts,
+                            )
+                        except Exception as error:
+                            timeouts += int(_is_timeout_error(error))
+                            for incomplete in task.part_file.parent.glob(
+                                f"incomplete-{task.batch_number:06d}-worker-{worker_id}-*.parquet"
+                            ):
+                                incomplete.unlink(missing_ok=True)
+                            if connection is not None:
+                                connection.close()
+                                connection = None
+                            if retry_number < DAILY_COMPUSTAT_BATCH_MAX_RETRIES:
+                                retry_number += 1
+                                retry_delay = DAILY_COMPUSTAT_RETRY_BACKOFF_SECONDS[
+                                    retry_number - 1
+                                ]
+                                if monitor is not None:
+                                    monitor.note(
+                                        f"retrying {task.table_name} batch "
+                                        f"{task.batch_number:,}/{task.total_batches:,} "
+                                        f"worker={worker_id} retry={retry_number} "
+                                        f"delay_seconds={retry_delay:g} "
+                                        f"timeout={bool(timeouts)} error_type={type(error).__name__}"
+                                    )
+                                if stop_event.wait(retry_delay):
+                                    break
+                                continue
+                            if monitor is not None:
+                                monitor.record_download(
+                                    event_type="batch",
+                                    table=task.table_name,
+                                    status="failed",
+                                    started_at_utc=attempt_started_at,
+                                    duration_seconds=time.monotonic() - attempt_started,
+                                    batch_number=task.batch_number,
+                                    total_batches=task.total_batches,
+                                    worker_id=worker_id,
+                                    pair_count=len(task.pairs),
+                                    retries=retry_number,
+                                    timeouts=timeouts,
+                                    error_type=type(error).__name__,
+                                )
+                            errors.put(
+                                _DailyBatchDownloadError(
+                                    f"daily download failed for {task.table_name} batch "
+                                    f"{task.batch_number}/{task.total_batches} after "
+                                    f"{retry_number} retries; error details were redacted"
+                                )
+                            )
+                            stop_event.set()
+                            break
+                        else:
+                            accept_result(result)
+                            break
+                    pending.task_done()
+            except Exception as error:
+                errors.put(
+                    _DailyBatchDownloadError(
+                        f"daily download worker {worker_id} failed "
+                        f"({type(error).__name__}); error details were redacted"
+                    )
+                )
+                stop_event.set()
+            finally:
+                if connection is not None:
+                    connection.close()
+
+        threads = [
+            threading.Thread(
+                target=worker,
+                args=(worker_id,),
+                name=f"jkp-daily-download-{worker_id}",
+            )
+            for worker_id in range(1, worker_count + 1)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if not errors.empty():
+            raise errors.get()
+
+    for table_name in table_names:
+        results = results_by_table[table_name]
+        duration = time.monotonic() - table_started[table_name]
+        row_count = sum(result.row_count for result in results)
+        bytes_written = sum(result.bytes_written for result in results)
+        retries = sum(result.retries for result in results)
+        timeouts = sum(result.timeouts for result in results)
+        if monitor is not None:
+            monitor.record_download(
+                event_type="table",
+                table=table_name,
+                status="completed",
+                started_at_utc=table_started_at[table_name],
+                duration_seconds=duration,
+                pair_count=table_pair_counts[table_name],
+                row_count=row_count,
+                bytes_written=bytes_written,
+                retries=retries,
+                timeouts=timeouts,
+                completed_batches=len(results),
+                table_completion_percent=100.0,
+                overall_completion_percent=100.0,
+            )
+        message = (
+            f"completed {table_name} table pairs={table_pair_counts[table_name]:,} "
+            f"batches={len(results):,} rows={row_count:,} "
+            f"size_gib={bytes_written / (1024**3):.2f} duration={duration:.1f}s "
+            f"retries={retries} timeouts={timeouts}"
+        )
+        if monitor is not None:
+            monitor.note(message)
+        else:
+            print(message, flush=True)
+
+
+def build_compustat_age_anchor_query(raw_schema: str) -> str:
+    """Build the full-history, index-driven Compustat age-anchor query.
+
+    The daily price table is hundreds of millions of rows, so this deliberately
+    starts from the small security header and performs ``ORDER BY datadate
+    LIMIT 1`` probes on each source's natural-key index.  It reproduces the
+    years used by ``firm_age`` without scanning or downloading full history.
+
+    Company rows (``iid`` NULL) carry the first accounting and return dates.
+    A Global security's return date is its first daily row with a price: the
+    total-return table starts most Global securities with an empty 2 January
+    1984 row, which would date them all from 1983.
+    Security rows carry ``comp_dprc_first``, the first daily price of a North
+    American security that the monthly panel would keep (price, currency,
+    prcstd 3/4/10): a full-history panel can start there, before the monthly
+    file, and ``firm_age`` needs it to give every run window the same age.
+    """
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", raw_schema):
+        raise ValueError(f"Invalid raw PostgreSQL schema: {raw_schema!r}")
+    schema = _pg_ident(raw_schema)
+
+    def first_date(table: str, condition: str = "") -> str:
+        return (
+            f"(SELECT x.datadate FROM {schema}.{_pg_ident(table)} x "
+            f"WHERE x.gvkey=s.gvkey AND x.iid=s.iid{condition} "
+            "ORDER BY x.datadate LIMIT 1)"
+        )
+
+    global_first = first_date("sec_dprc", " AND x.prccd IS NOT NULL")
+    national_first = ",\n             ".join(
+        first_date(table) for table in ("sec_mth", "sec_mthprc", "sec_mthtrt")
+    )
+    daily_first = (
+        f"(SELECT x.datadate FROM {schema}.{_pg_ident('sec_dprc')} x "
+        "WHERE x.gvkey=s.gvkey AND x.iid=s.iid AND x.prccd IS NOT NULL "
+        "AND x.curcdd IS NOT NULL AND x.prcstd IN (3, 4, 10) "
+        "ORDER BY x.datadate LIMIT 1)"
+    )
+    return f"""
+WITH security_pairs AS MATERIALIZED (
+  SELECT s.gvkey,
+         s.iid,
+         CASE WHEN s.iid LIKE '%W' THEN
+           {global_first}
+         ELSE
+           LEAST(
+             {national_first}
+           )
+         END AS first_date,
+         CASE WHEN s.iid LIKE '%W' THEN NULL ELSE {daily_first} END AS first_daily
+  FROM {schema}.{_pg_ident("security")} s
+  LEFT JOIN {schema}.{_pg_ident("company")} c ON c.gvkey=s.gvkey
+  WHERE s.iid NOT LIKE '%W'
+     OR (s.iid LIKE '%W'
+         AND c.fic IS DISTINCT FROM 'USA'
+         AND c.fic IS DISTINCT FROM 'CAN')
+), ret AS (
+  SELECT gvkey, MIN(first_date)::date AS comp_ret_first
+  FROM security_pairs
+  WHERE first_date IS NOT NULL
+  GROUP BY gvkey
+), acc AS (
+  SELECT gvkey, MIN(datadate)::date AS comp_acc_first
+  FROM {schema}.{_pg_ident("co_adesind")}
+  WHERE popsrc IN ('D', 'I')
+  GROUP BY gvkey
+)
+SELECT COALESCE(ret.gvkey, acc.gvkey)::varchar AS gvkey,
+       NULL::varchar AS iid,
+       ret.comp_ret_first,
+       acc.comp_acc_first,
+       NULL::date AS comp_dprc_first
+FROM ret
+FULL JOIN acc USING (gvkey)
+UNION ALL
+SELECT gvkey::varchar, iid::varchar, NULL::date, NULL::date, first_daily::date
+FROM security_pairs
+WHERE first_daily IS NOT NULL
+ORDER BY gvkey, iid NULLS FIRST
+""".strip()
+
+
+def download_postgres_query_attached(
+    duckdb_conn: duckdb.DuckDBPyConnection,
+    db_alias: str,
+    remote_sql: str,
+    filename: str,
+) -> None:
+    """Execute a PostgreSQL-side query and copy its small result to Parquet."""
+    duckdb_conn.execute(f"""
+        COPY (
+          SELECT *
+          FROM postgres_query({_sql_literal(db_alias)}, {_sql_literal(remote_sql)})
+        )
+        TO {_sql_literal(filename)} (FORMAT PARQUET);
+    """)
+
+
+def download_compustat_age_anchor_attached(
+    duckdb_conn: duckdb.DuckDBPyConnection,
+    db_alias: str,
+    filename: str,
+    raw_schema: str,
+) -> None:
+    """Download the small full-history company age anchor."""
+    download_postgres_query_attached(
+        duckdb_conn,
+        db_alias,
+        build_compustat_age_anchor_query(raw_schema),
+        filename,
+    )
+
+
+def download_compustat_industry_history_attached(
+    duckdb_conn: duckdb.DuckDBPyConnection,
+    db_alias: str,
+    paths: DataPaths,
+    raw_schema: str,
+    start_date: date | None,
+    end_date: date | None,
+    source_label: str,
+) -> None:
+    """Download dated industry history separately from annual financial filings."""
+    table = "comp.industry_history"
+    filename = str(paths.raw_tables_dir / "comp_industry_history.parquet")
+    started_at = datetime.now(UTC).isoformat()
+    started = time.monotonic()
+    _report_progress(f"Downloading {source_label} dated industry history")
+    try:
+        download_postgres_query_attached(
+            duckdb_conn,
+            db_alias,
+            build_industry_history_query(raw_schema, start_date, end_date),
+            filename,
+        )
+    except Exception as exc:
+        _record_table_download_failure(
+            table,
+            started_at_utc=started_at,
+            started_monotonic=started,
+            error=exc,
+            timeouts=int(_is_timeout_error(exc)),
+        )
+        _raise_redacted_source_error(source_label, "industry-history download", exc)
+    _record_single_table_download(
+        duckdb_conn,
+        table,
+        filename,
+        started_at_utc=started_at,
+        started_monotonic=started,
+    )
+
+
+def _raise_redacted_source_error(source_label: str, action: str, exc: Exception) -> None:
+    """Raise a useful source error without echoing a connection string."""
+    raise RuntimeError(
+        f"{source_label} {action} failed ({exc.__class__.__name__}). "
+        "Connection details were redacted; check the source configuration and database logs."
+    ) from None
+
+
 @measure_time
 def download_raw_data_tables(
     paths: DataPaths,
-    username: str,
-    password: str,
+    username: str | None = None,
+    password: str | None = None,
     end_date: date | None = None,
     persistent_connection: bool = False,
+    bypass_crsp: bool = False,
+    start_date: date | None = None,
+    connection_info: str | None = None,
+    source_label: str = "WRDS",
+    raw_schema: str = "comp",
+    daily_download_workers: int = 1,
 ) -> None:
     """
     Description:
-        Bulk-download core WRDS tables to raw_tables and a few curated variants with column subsets.
+        Bulk-download WRDS-shaped source tables to raw_tables.
 
     Steps:
-        1) Connect to WRDS; iterate through a fixed list of library.tables.
+        1) Connect to the selected PostgreSQL source; iterate through a fixed
+           list of library.tables.
         2) For each table: download to raw_tables/lib_table.parquet, applying date filtering
-           when end_date is provided and the table has a known date column.
+           to [start_date, end_date] (either bound optional) when the table has a known
+           date column. SECD/G_SECD are pair-batched into Parquet datasets; the three
+           large Compustat tables transfer only pipeline-consumed columns.
         3) If persistent_connection: ATTACH a single postgres connection and download all tables.
-           Otherwise: use postgres_scan() which creates a new connection per query.
+           Otherwise: use postgres_scan() which creates a new connection per query; with
+           daily_download_workers > 1 the SECD/G_SECD batch queue runs on a background
+           thread concurrently with the remaining tables and the age anchor.
         4) Disconnect.
 
     Args:
-        username: WRDS username
-        password: WRDS password
+        username: WRDS username when ``connection_info`` is not supplied.
+        password: WRDS password when ``connection_info`` is not supplied, or None to use
+            ~/.pgpass. It reaches libpq through PGPASSWORD (wrds_password_env), never the
+            conninfo.
+        connection_info: Optional complete PostgreSQL connection URL/DSN, used
+            for XpressFeed RDS. It is never printed.
+        raw_schema: Schema containing native XpressFeed tables (``public`` on
+            RDS and ``comp`` on WRDS).
         persistent_connection: If True, use a single persistent connection via ATTACH.
             This reduces MFA prompts on systems with NAT IP rotation (e.g., Yale Bouchet).
             If False (default), use postgres_scan() which creates a new connection per query.
+        daily_download_workers: Shared SECD/G_SECD batch workers, 1 to
+            MAX_DAILY_COMPUSTAT_DOWNLOAD_WORKERS; production CLI runs default to
+            DAILY_DOWNLOAD_WORKERS while direct library calls remain serial.
 
     Output:
         Parquet files under raw_tables/ (Compustat, CRSP, FF, etc.).
@@ -803,6 +2097,7 @@ def download_raw_data_tables(
         "comp.r_ex_codes",
         "comp.g_sec_history",
         "comp.sec_history",
+        "comp.sec_id_history",
         "comp.company",
         "comp.g_company",
         "crsp.stksecurityinfohist",
@@ -824,6 +2119,9 @@ def download_raw_data_tables(
         "comp.g_secd",
     ]
 
+    if bypass_crsp:
+        table_names = [t for t in table_names if not t.startswith("crsp.")]
+
     # Tables with a known date column are filtered to end_date during download.
     # Reference/metadata tables (not listed here) are downloaded in full.
     date_columns: dict[str, str] = {
@@ -838,52 +2136,412 @@ def download_raw_data_tables(
         "comp.g_fundq": "datadate",
     }
 
-    wrds_session_data = gen_wrds_connection_info(username, password)
-    con = duckdb.connect(":memory:")
-    con.execute("INSTALL postgres; LOAD postgres;")
-
-    if persistent_connection:
-        # Use ATTACH for a single persistent connection (reduces MFA on NAT-rotated networks).
-        # DuckDB's postgres extension includes the full connection string (with password)
-        # in error messages. If the connection fails, suppress the original exception to
-        # avoid leaking credentials in logs/tracebacks, and raise a generic error instead.
-        try:
-            con.execute(f"ATTACH '{wrds_session_data}' AS wrds (TYPE postgres, READ_ONLY)")
-        except Exception as e:
-            if password in str(e):
-                raise RuntimeError(
-                    "Failed to attach persistent WRDS connection. "
-                    "Check credentials and MFA approval."
-                ) from None
-            raise
-        try:
-            for table in table_names:
-                download_wrds_table_attached(
-                    con,
-                    "wrds",
-                    table,
-                    str(paths.raw_tables_dir / (table.replace(".", "_") + ".parquet")),
-                    date_column=date_columns.get(table),
-                    end_date=end_date,
-                )
-        finally:
-            con.execute("DETACH wrds")
+    if connection_info is None:
+        # password may be None: libpq then reads ~/.pgpass (wrds_credentials' pgpass path)
+        if not username:
+            raise ValueError("A WRDS username is required when connection_info is absent")
+        source_connection_info = gen_wrds_connection_info(username)
     else:
-        # Use postgres_scan() which creates a new connection per query (default)
-        for table in table_names:
-            download_wrds_table(
-                wrds_session_data,
-                con,
-                table,
-                str(paths.raw_tables_dir / (table.replace(".", "_") + ".parquet")),
-                date_column=date_columns.get(table),
-                end_date=end_date,
-            )
+        source_connection_info = connection_info
+    source_connection_info = with_pg_statement_timeout(source_connection_info)
+    if not 1 <= daily_download_workers <= MAX_DAILY_COMPUSTAT_DOWNLOAD_WORKERS:
+        raise ValueError(
+            f"daily_download_workers must be between 1 and {MAX_DAILY_COMPUSTAT_DOWNLOAD_WORKERS}"
+        )
+    # libpq reads the WRDS password from PGPASSWORD for every connection opened in here;
+    # the XpressFeed URL carries its own credentials and password is None.
+    with wrds_password_env(password):
+        con = duckdb.connect(":memory:")
+        con.execute("INSTALL postgres; LOAD postgres;")
 
-    con.close()
+        if persistent_connection:
+            # Use ATTACH for a single persistent connection (reduces MFA on NAT-rotated networks).
+            # DuckDB's postgres extension includes the full connection string (with password)
+            # in error messages. If the connection fails, suppress the original exception to
+            # avoid leaking credentials in logs/tracebacks, and raise a generic error instead.
+            try:
+                con.execute(
+                    f"ATTACH {_sql_literal(source_connection_info)} "
+                    "AS source_db (TYPE postgres, READ_ONLY)"
+                )
+            except Exception as e:
+                _raise_redacted_source_error(source_label, "connection", e)
+            # The SECD/G_SECD queue needs only the two security header parquets, so it
+            # starts as soon as those exist and drains while the remaining headers and
+            # the age anchor download on the main thread. Without this the phase is
+            # strictly serial and the source database sits at one busy core out of
+            # eight for the ~9 minutes of header downloads, then one again for the
+            # anchor. The same overlap already existed in the postgres_scan branch
+            # below; production runs with --persistent-connection and so never got it.
+            cancel_event = threading.Event()
+            # the monitor ContextVar is not thread-inherited
+            run_context = contextvars.copy_context()
+            queue_future: Future[None] | None = None
+
+            def run_daily_queue() -> None:
+                # Its own connection and its own ATTACH. `con` stays with the main
+                # thread for the remaining headers, and one DuckDB connection cannot
+                # serve both without serialising them back together.
+                queue_connection = duckdb.connect(":memory:")
+                try:
+                    queue_connection.execute("LOAD postgres;")
+                    queue_connection.execute(
+                        f"ATTACH {_sql_literal(source_connection_info)} "
+                        "AS source_db (TYPE postgres, READ_ONLY)"
+                    )
+                    download_wrds_daily_tables_parallel(
+                        source_connection_info,
+                        queue_connection,
+                        paths,
+                        tuple(DAILY_COMPUSTAT_PAIR_HEADERS),
+                        date_columns,
+                        start_date=start_date,
+                        end_date=end_date,
+                        worker_count=daily_download_workers,
+                        planning_db_alias="source_db",
+                        cancel_event=cancel_event,
+                    )
+                finally:
+                    queue_connection.close()
+
+            # Not a `with` block: the loop below would have to be re-indented, and the
+            # shutdown has to be ordered after cancel_event in the finally anyway.
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jkp-daily-queue")
+            try:
+                for table in table_names:
+                    if daily_download_workers > 1 and table in DAILY_COMPUSTAT_PAIR_HEADERS:
+                        continue
+                    filename = str(paths.raw_tables_dir / (table.replace(".", "_") + ".parquet"))
+                    _report_progress(f"Downloading {source_label} table {table}")
+                    selected_columns = LARGE_COMPUSTAT_COLUMNS.get(table)
+                    pair_header = DAILY_COMPUSTAT_PAIR_HEADERS.get(table)
+                    pairs: list[tuple[str, str]] | None = None
+                    table_started_at = datetime.now(UTC).isoformat()
+                    table_started = time.monotonic()
+                    retries = 0
+                    timeouts = 0
+                    try:
+                        if pair_header is not None:
+                            assert selected_columns is not None
+                            pairs = load_security_pairs(con, paths.raw_table_source(pair_header))
+                            download_wrds_daily_table_batched_attached(
+                                con,
+                                "source_db",
+                                table,
+                                filename,
+                                pairs,
+                                selected_columns,
+                                date_column=date_columns[table],
+                                end_date=end_date,
+                                start_date=start_date,
+                            )
+                        else:
+                            download_wrds_table_attached(
+                                con,
+                                "source_db",
+                                table,
+                                filename,
+                                date_column=date_columns.get(table),
+                                end_date=end_date,
+                                start_date=start_date,
+                                selected_columns=selected_columns,
+                            )
+                    except Exception as e:
+                        if e.__class__.__name__ != "OutOfMemoryException":
+                            _record_table_download_failure(
+                                table,
+                                started_at_utc=table_started_at,
+                                started_monotonic=table_started,
+                                error=e,
+                                retries=retries,
+                                timeouts=timeouts + int(_is_timeout_error(e)),
+                            )
+                            _raise_redacted_source_error(source_label, f"download of {table}", e)
+                        retries = 1
+                        timeouts += int(_is_timeout_error(e))
+                        Path(filename).unlink(missing_ok=True)
+                        _report_progress(
+                            f"Attached {source_label} download ran out of memory on {table}; "
+                            "retrying with postgres_scan."
+                        )
+                        try:
+                            if pair_header is not None:
+                                assert selected_columns is not None
+                                if pairs is None:
+                                    pairs = load_security_pairs(
+                                        con, paths.raw_table_source(pair_header)
+                                    )
+                                download_wrds_daily_table_batched(
+                                    source_connection_info,
+                                    con,
+                                    table,
+                                    filename,
+                                    pairs,
+                                    selected_columns,
+                                    date_column=date_columns[table],
+                                    end_date=end_date,
+                                    start_date=start_date,
+                                )
+                            else:
+                                download_wrds_table(
+                                    source_connection_info,
+                                    con,
+                                    table,
+                                    filename,
+                                    date_column=date_columns.get(table),
+                                    end_date=end_date,
+                                    start_date=start_date,
+                                    selected_columns=selected_columns,
+                                )
+                        except Exception as retry_error:
+                            _record_table_download_failure(
+                                table,
+                                started_at_utc=table_started_at,
+                                started_monotonic=table_started,
+                                error=retry_error,
+                                retries=retries,
+                                timeouts=timeouts + int(_is_timeout_error(retry_error)),
+                            )
+                            _raise_redacted_source_error(
+                                source_label, f"fallback download of {table}", retry_error
+                            )
+                    if pair_header is None:
+                        _record_single_table_download(
+                            con,
+                            table,
+                            filename,
+                            started_at_utc=table_started_at,
+                            started_monotonic=table_started,
+                            retries=retries,
+                            timeouts=timeouts,
+                        )
+                    # comp.security is the later of the two pair headers in table_names,
+                    # so the queue's planner inputs are now on disk.
+                    if daily_download_workers > 1 and table == "comp.security":
+                        _report_progress(
+                            f"Downloading {source_label} daily Compustat tables with "
+                            f"{daily_download_workers} shared workers"
+                        )
+                        queue_future = pool.submit(run_context.run, run_daily_queue)
+                _report_progress(f"Downloading {source_label} full-history age anchor")
+                anchor_filename = str(paths.raw_tables_dir / "comp_age_anchor.parquet")
+                anchor_started_at = datetime.now(UTC).isoformat()
+                anchor_started = time.monotonic()
+                try:
+                    download_compustat_age_anchor_attached(
+                        con,
+                        "source_db",
+                        anchor_filename,
+                        raw_schema,
+                    )
+                except Exception as e:
+                    _record_table_download_failure(
+                        "comp.age_anchor",
+                        started_at_utc=anchor_started_at,
+                        started_monotonic=anchor_started,
+                        error=e,
+                        timeouts=int(_is_timeout_error(e)),
+                    )
+                    _raise_redacted_source_error(source_label, "age-anchor download", e)
+                _record_single_table_download(
+                    con,
+                    "comp.age_anchor",
+                    anchor_filename,
+                    started_at_utc=anchor_started_at,
+                    started_monotonic=anchor_started,
+                )
+                download_compustat_industry_history_attached(
+                    con, "source_db", paths, raw_schema, start_date, end_date, source_label
+                )
+                download_split_events_attached(con, "source_db", paths, raw_schema, source_label)
+                if queue_future is not None:
+                    try:
+                        queue_future.result()
+                    except _DailyBatchDownloadError:
+                        raise
+                    except Exception as error:
+                        _raise_redacted_source_error(source_label, "parallel daily download", error)
+            finally:
+                # Cancel before shutdown: shutdown(wait=True) would otherwise block for
+                # the rest of the queue after the main thread has already failed.
+                if queue_future is not None and not queue_future.done():
+                    cancel_event.set()
+                pool.shutdown(wait=True)
+                con.execute("DETACH source_db")
+        else:
+            # Use postgres_scan() which creates a new connection per query (default).
+            # With workers > 1 the SECD/G_SECD batch queue needs only the two security
+            # header parquets, so it starts on a background thread as soon as those
+            # exist and drains while the remaining tables (and the age anchor) download
+            # here on the main thread.
+            cancel_event = threading.Event()
+            # the monitor ContextVar is not thread-inherited
+            run_context = contextvars.copy_context()
+            queue_future: Future[None] | None = None
+
+            def run_daily_queue() -> None:
+                planning_connection = duckdb.connect(":memory:")
+                try:
+                    planning_connection.execute("LOAD postgres;")
+                    download_wrds_daily_tables_parallel(
+                        source_connection_info,
+                        planning_connection,
+                        paths,
+                        tuple(DAILY_COMPUSTAT_PAIR_HEADERS),
+                        date_columns,
+                        start_date=start_date,
+                        end_date=end_date,
+                        worker_count=daily_download_workers,
+                        cancel_event=cancel_event,
+                    )
+                finally:
+                    planning_connection.close()
+
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="jkp-daily-queue") as pool:
+                try:
+                    for table in table_names:
+                        if daily_download_workers > 1 and table in DAILY_COMPUSTAT_PAIR_HEADERS:
+                            continue
+                        _report_progress(f"Downloading {source_label} table {table}")
+                        filename = str(
+                            paths.raw_tables_dir / (table.replace(".", "_") + ".parquet")
+                        )
+                        selected_columns = LARGE_COMPUSTAT_COLUMNS.get(table)
+                        pair_header = DAILY_COMPUSTAT_PAIR_HEADERS.get(table)
+                        table_started_at = datetime.now(UTC).isoformat()
+                        table_started = time.monotonic()
+                        retries = 0
+                        timeouts = 0
+                        try:
+                            if pair_header is not None:
+                                assert selected_columns is not None
+                                pairs = load_security_pairs(
+                                    con, paths.raw_table_source(pair_header)
+                                )
+                                download_wrds_daily_table_batched(
+                                    source_connection_info,
+                                    con,
+                                    table,
+                                    filename,
+                                    pairs,
+                                    selected_columns,
+                                    date_column=date_columns[table],
+                                    end_date=end_date,
+                                    start_date=start_date,
+                                )
+                            else:
+                                for attempt in (0, 1):
+                                    try:
+                                        download_wrds_table(
+                                            source_connection_info,
+                                            con,
+                                            table,
+                                            filename,
+                                            date_column=date_columns.get(table),
+                                            end_date=end_date,
+                                            start_date=start_date,
+                                            selected_columns=selected_columns,
+                                        )
+                                        break
+                                    except Exception as e:
+                                        if attempt or not _is_timeout_error(e):
+                                            raise
+                                        retries = 1
+                                        timeouts = 1
+                                        Path(filename).unlink(missing_ok=True)
+                                        _report_progress(
+                                            f"{source_label} download of {table} timed "
+                                            "out; retrying once."
+                                        )
+                        except Exception as e:
+                            _record_table_download_failure(
+                                table,
+                                started_at_utc=table_started_at,
+                                started_monotonic=table_started,
+                                error=e,
+                                retries=retries,
+                                timeouts=timeouts + int(_is_timeout_error(e)),
+                            )
+                            _raise_redacted_source_error(source_label, f"download of {table}", e)
+                        if pair_header is None:
+                            _record_single_table_download(
+                                con,
+                                table,
+                                filename,
+                                started_at_utc=table_started_at,
+                                started_monotonic=table_started,
+                                retries=retries,
+                                timeouts=timeouts,
+                            )
+                        # comp.security is the later of the two pair headers in
+                        # table_names, so the queue's planner inputs are now on disk.
+                        if daily_download_workers > 1 and table == "comp.security":
+                            _report_progress(
+                                f"Downloading {source_label} daily Compustat tables with "
+                                f"{daily_download_workers} shared workers"
+                            )
+                            queue_future = pool.submit(run_context.run, run_daily_queue)
+
+                    _report_progress(f"Downloading {source_label} full-history age anchor")
+                    anchor_alias = "age_anchor_source"
+                    anchor_filename = str(paths.raw_tables_dir / "comp_age_anchor.parquet")
+                    anchor_started_at = datetime.now(UTC).isoformat()
+                    anchor_started = time.monotonic()
+                    try:
+                        con.execute(
+                            f"ATTACH {_sql_literal(source_connection_info)} AS {anchor_alias} "
+                            "(TYPE postgres, READ_ONLY)"
+                        )
+                        download_compustat_age_anchor_attached(
+                            con,
+                            anchor_alias,
+                            anchor_filename,
+                            raw_schema,
+                        )
+                    except Exception as e:
+                        _record_table_download_failure(
+                            "comp.age_anchor",
+                            started_at_utc=anchor_started_at,
+                            started_monotonic=anchor_started,
+                            error=e,
+                            timeouts=int(_is_timeout_error(e)),
+                        )
+                        _raise_redacted_source_error(source_label, "age-anchor download", e)
+                    else:
+                        _record_single_table_download(
+                            con,
+                            "comp.age_anchor",
+                            anchor_filename,
+                            started_at_utc=anchor_started_at,
+                            started_monotonic=anchor_started,
+                        )
+                        download_compustat_industry_history_attached(
+                            con, anchor_alias, paths, raw_schema, start_date, end_date, source_label
+                        )
+                        download_split_events_attached(
+                            con, anchor_alias, paths, raw_schema, source_label
+                        )
+                    finally:
+                        with contextlib.suppress(Exception):
+                            con.execute(f"DETACH {anchor_alias}")
+
+                    if queue_future is not None:
+                        try:
+                            queue_future.result()
+                        except _DailyBatchDownloadError:
+                            raise
+                        except Exception as error:
+                            _raise_redacted_source_error(
+                                source_label, "parallel daily download", error
+                            )
+                except BaseException:
+                    # Stop the queue so the executor's join does not outlive the error.
+                    cancel_event.set()
+                    raise
+
+        con.close()
 
 
-@measure_time
 def aug_msf_v2(paths: DataPaths):
     """
     Description:
@@ -892,7 +2550,7 @@ def aug_msf_v2(paths: DataPaths):
         missing for non-TR monthly rows (e.g., BA). Called from gen_raw_data_dfs().
 
     Steps:
-        1) Read msf_v2 (monthly) and dsf_v2 (daily) from raw_tables parquet.
+        1) Read msf_v2 (monthly) and dsf_v2 (daily) in place with DuckDB.
         2) Filter dsf_v2 to dlyprcflg == "TR", construct yyyymm from dlycaldt, and keep (permno, yyyymm, dlyprc).
         3) For each (permno, yyyymm), compute:
            - mthaskhi = max(dlyprc)
@@ -905,47 +2563,32 @@ def aug_msf_v2(paths: DataPaths):
         Writes raw_data_dfs/crsp_msf_v2_aug.parquet with all original columns
         plus mthaskhi and mthbidlo.
     """
-    con = ibis.duckdb.connect(threads=os.cpu_count())
-    msf = con.read_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet")
-    dsf = con.read_parquet(paths.raw_tables_dir / "crsp_dsf_v2.parquet")
-
-    dt = dsf.dlycaldt.cast("date")
-
-    d = (
-        dsf.filter(dsf.dlyprcflg == "TR")
-        .mutate(
-            yyyymm=(dt.year() * 100 + dt.month()).cast("int32"),
-            dlyprc=dsf.dlyprc.cast("double"),
-        )
-        .select(["permno", "yyyymm", "dlyprc"])
-    )
-
-    m = d.group_by(["permno", "yyyymm"]).aggregate(
-        mthaskhi=d.dlyprc.max(),
-        mthbidlo=d.dlyprc.min(),
-    )
-
-    msf_joined = msf.join(
-        m,
-        how="left",
-        predicates=[msf.permno == m.permno, msf.yyyymm == m.yyyymm],
-    ).select([msf] + [m.mthaskhi, m.mthbidlo])
-
-    msf_aug = msf_joined.mutate(
-        mthaskhi=ibis.cases(
-            (msf_joined.mthprcflg == "TR", msf_joined.mthaskhi),
-            else_=ibis.null(),
-        ),
-        mthbidlo=ibis.cases(
-            (msf_joined.mthprcflg == "TR", msf_joined.mthbidlo),
-            else_=ibis.null(),
-        ),
-    )
-
-    msf_aug.to_parquet(paths.interim_dir / "raw_data_dfs" / "crsp_msf_v2_aug.parquet")
+    msf = (paths.raw_tables_dir / "crsp_msf_v2.parquet").as_posix()
+    dsf = (paths.raw_tables_dir / "crsp_dsf_v2.parquet").as_posix()
+    out = (paths.interim_dir / "raw_data_dfs" / "crsp_msf_v2_aug.parquet").as_posix()
+    with _duckdb_connect(paths) as con:
+        con.execute(f"""
+        COPY (
+            WITH d AS (
+                SELECT
+                    permno,
+                    CAST(year(dlycaldt) * 100 + month(dlycaldt) AS INTEGER) AS yyyymm,
+                    MAX(CAST(dlyprc AS DOUBLE)) AS mthaskhi,
+                    MIN(CAST(dlyprc AS DOUBLE)) AS mthbidlo
+                FROM read_parquet('{dsf}')
+                WHERE dlyprcflg = 'TR'
+                GROUP BY ALL
+            )
+            SELECT
+                m.*,
+                CASE WHEN m.mthprcflg = 'TR' THEN d.mthaskhi END AS mthaskhi,
+                CASE WHEN m.mthprcflg = 'TR' THEN d.mthbidlo END AS mthbidlo
+            FROM read_parquet('{msf}') AS m
+            LEFT JOIN d ON m.permno = d.permno AND m.yyyymm = d.yyyymm
+        ) TO '{out}' (FORMAT PARQUET)
+        """)
 
 
-@measure_time
 def build_mcti(paths: DataPaths):
     """
     Description:
@@ -954,8 +2597,8 @@ def build_mcti(paths: DataPaths):
     Steps:
         1) Read indmthseriesdata and indseriesinfohdr from parquet.
         2) Inner join indmthseriesdata with indseriesinfohdr on "indno".
-        4) Filter for CRSP 30-Year Treasury Returns (indno == 1000708).
-        5) Write parquet to raw_data_dfs/crsp_mcti.parquet
+        3) Filter for CRSP 30-day T-bill returns (indno == 1000708).
+        4) Write parquet to raw_data_dfs/crsp_mcti.parquet
 
     Output:
         Writes raw_data_dfs/crsp_mcti.parquet (no return value).
@@ -977,7 +2620,11 @@ def build_mcti(paths: DataPaths):
 
 
 @measure_time
-def prepare_comp_sf(paths: DataPaths, freq):
+def prepare_comp_sf(
+    paths: DataPaths,
+    freq,
+    bypass_crsp: bool = False,
+):
     """
     Description:
         Prepare Compustat security-file derivatives (Comp DSF/SSF equivalents) for daily/monthly runs.
@@ -985,6 +2632,9 @@ def prepare_comp_sf(paths: DataPaths, freq):
     Steps:
         1) Ensure firm-shares table is populated (populate_own), then create Comp DSF (gen_comp_dsf).
         2) Run process_comp_sf1 for requested frequency: 'd', 'm', or 'both'.
+
+    When ``bypass_crsp`` is True, excess returns use the FF risk-free rate (with a
+    last-month fallback) instead of the CRSP 30y T-bill. See config.BYPASS_CRSP.
 
     Output:
         Intermediate Comp security files written by downstream helpers (no direct return).
@@ -998,10 +2648,10 @@ def prepare_comp_sf(paths: DataPaths, freq):
     )
     gen_comp_dsf(paths)
     if freq == "both":
-        process_comp_sf1(paths, "d")
-        process_comp_sf1(paths, "m")
+        process_comp_sf1(paths, "d", bypass_crsp=bypass_crsp)
+        process_comp_sf1(paths, "m", bypass_crsp=bypass_crsp)
     else:
-        process_comp_sf1(paths, freq)
+        process_comp_sf1(paths, freq, bypass_crsp=bypass_crsp)
 
 
 def populate_own(paths: DataPaths, inset_path, idvar, datevar, datename):
@@ -1045,13 +2695,18 @@ def compustat_fx(paths: DataPaths):
     Description:
         Construct a complete daily FX (currency to USD) time series per currency, including USD=1.
         Fills gaps by expanding each FX observation to all dates up to the next observation.
+        Compustat's rates start in February 1982, but North American Compustat has CAD reports
+        and prices from the 1950s on. CAD is extended back to January 1960 with month-end
+        rates (OECD Main Economic Indicators, FRED series CCUSSP01CAM650N) bundled in
+        resources/fx_cad_1960_1982.csv; these reports and prices are all dated at a month-end.
 
     Steps:
         1) Create a seed row for USD with fx=1.0 starting 1950-01-01.
-        2) Load __fx1 (curcdd, datadate, fx) and vertically concat the USD seed.
-        3) For each curcdd, compute next datadate; build a date range [datadate, next) per row.
-        4) Explode ranges to daily rows; fallback to single-day list if next is null.
-        5) Drop duplicates, sort by {curcdd, datadate}, and collect to a DataFrame.
+        2) Load the bundled CAD month-end rates dated before Compustat's first CAD rate.
+        3) Load __fx1 (curcdd, datadate, fx) and vertically concat the USD and CAD rows.
+        4) For each curcdd, compute next datadate; build a date range [datadate, next) per row.
+        5) Explode ranges to daily rows; fallback to single-day list if next is null.
+        6) Drop duplicates, sort by {curcdd, datadate}, and collect to a DataFrame.
 
     Output:
         Polars DataFrame with columns {datadate, curcdd, fx} at daily frequency (to USD).
@@ -1062,8 +2717,20 @@ def compustat_fx(paths: DataPaths):
         .lazy()
     )
     __fx1 = pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "__fx1.parquet")
+    cad_backfill = (
+        pl.scan_csv(
+            get_fx_cad_backfill_path(),
+            schema={"curcdd": pl.String, "datadate": pl.Date, "fx": pl.Float64},
+        )
+        .join(
+            __fx1.filter(pl.col("curcdd") == "CAD").select(cad_start=pl.col("datadate").min()),
+            how="cross",
+        )
+        .filter(pl.col("datadate") < pl.col("cad_start"))
+        .drop("cad_start")
+    )
     __fx1 = (
-        pl.concat([aux, __fx1], how="vertical_relaxed")
+        pl.concat([aux, cad_backfill, __fx1], how="vertical_relaxed")
         .sort(["curcdd", "datadate"])
         .with_columns(aux=col("datadate").shift(-1).over("curcdd"))
         .with_columns(
@@ -1082,24 +2749,24 @@ def compustat_fx(paths: DataPaths):
     return __fx1.collect()
 
 
-def adj_trd_vol_NASDAQ(datevar, col_to_adjust, exchg_var, exchg_val):
+def adj_trd_vol_NASDAQ(datevar, col_to_adjust, is_nasdaq_expr):
     """
     Description:
         Apply historic NASDAQ trade-volume adjustments (pre-decimalization reporting) to a volume column.
 
     Steps:
-        1) Build date cutoffs: <2001-02-01, ≤2001-12-31, <2003-12-31.
-        2) If exchg_var == exchg_val (NASDAQ) and within windows, scale col_to_adjust by
+        1) Build date cutoffs: <2001-02-01, ≤2001-12-31, ≤2003-12-31.
+        2) If is_nasdaq_expr is true and within windows, scale col_to_adjust by
         1/2, 1/1.8, or 1/1.6 respectively; otherwise keep original.
         3) Return the adjusted expression aliased as the original column name.
 
     Output:
         Polars expression that yields adjusted trade volume for NASDAQ histories.
     """
-    c1 = col(exchg_var) == exchg_val
+    c1 = is_nasdaq_expr
     c2 = col(datevar) < pl.datetime(2001, 2, 1)
     c3 = col(datevar) <= pl.datetime(2001, 12, 31)
-    c4 = col(datevar) < pl.datetime(2003, 12, 31)
+    c4 = col(datevar) <= pl.datetime(2003, 12, 31)
     adj_trd_vol = (
         pl.when(c1 & c2)
         .then(col(col_to_adjust) / 2)
@@ -1112,6 +2779,64 @@ def adj_trd_vol_NASDAQ(datevar, col_to_adjust, exchg_var, exchg_val):
     return adj_trd_vol
 
 
+def _register_historical_exchange_view(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    view_name: str,
+    source_path: Path | str,
+    history_path: Path | str,
+) -> None:
+    """Register a pricing view with EXCHG resolved as of each observation date.
+
+    Compustat's security pricing headers can expose the latest exchange on old
+    observations.  ``sec_history`` is the point-in-time source of truth used by
+    the original SAS code.  An ASOF join is both interval-correct and efficient
+    for the very large daily Parquets.
+    """
+
+    def sql_path(value: Path | str) -> str:
+        return str(value).replace("\\", "/").replace("'", "''")
+
+    current_view = f"{view_name}_current"
+    history_view = f"{view_name}_exchange_history"
+    if not Path(history_path).is_file():
+        con.execute(f"""
+        CREATE VIEW {current_view} AS
+            SELECT * FROM read_parquet('{sql_path(source_path)}');
+        CREATE VIEW {view_name} AS SELECT * FROM {current_view};
+        """)
+        return
+    con.execute(f"""
+    CREATE VIEW {current_view} AS
+        SELECT * FROM read_parquet('{sql_path(source_path)}');
+    CREATE VIEW {history_view} AS
+        SELECT gvkey, iid, historical_exchg, effdate, thrudate
+        FROM read_parquet('{sql_path(history_path)}')
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY gvkey, iid, effdate
+            ORDER BY thrudate DESC NULLS FIRST, historical_exchg
+        ) = 1;
+    CREATE VIEW {view_name} AS
+        SELECT
+            s.* EXCLUDE (exchg),
+            CAST(
+                COALESCE(
+                    CASE
+                        WHEN h.effdate IS NOT NULL
+                         AND (h.thrudate IS NULL OR s.datadate <= h.thrudate)
+                        THEN h.historical_exchg
+                    END,
+                    s.exchg
+                ) AS INTEGER
+            ) AS exchg
+        FROM {current_view} AS s
+        ASOF LEFT JOIN {history_view} AS h
+            ON s.gvkey = h.gvkey
+           AND s.iid = h.iid
+           AND s.datadate >= h.effdate;
+    """)
+
+
 def gen_comp_dsf(paths: DataPaths):
     """
     Description:
@@ -1119,32 +2844,57 @@ def gen_comp_dsf(paths: DataPaths):
         prices/returns/volumes/dividends; store as __comp_dsf.parquet.
 
     Steps:
-        1) Materialize daily FX to fx_data.parquet; register SECD, G_SECD, firm-shares, and FX in DuckDB.
-        2) Create __comp_dsf_global from G_SECD: local prices, highs/lows (if prcstd≠5),
+        1) Build daily FX in Polars; DuckDB reads the frame directly.
+        2) Register SECD, G_SECD, firm-shares, and FX in DuckDB.
+        3) Create __comp_dsf_global from G_SECD: local prices, highs/lows (if prcstd≠5),
         shares traded, shares outstanding, local return index (ri_local), dividend currencies.
-        3) Create __comp_dsf_na from SECD with same fields; infer cshoc from firm-shares when missing.
-        4) Adjust NASDAQ (exchg=14) cshtrd by historical factors (2001 windows).
-        5) FULL OUTER JOIN NA and Global records; LEFT JOIN daily FX for trading and dividend currencies.
-        6) Compute USD variables: prc, prc_high, prc_low, market cap (me), USD turnover (dolvol),
+        A missing total-return factor trfd is replaced with 1 (production SAS coalesce).
+        4) Create __comp_dsf_na from SECD with same fields; infer cshoc from firm-shares when missing.
+        5) Adjust NASDAQ (exchg=14) cshtrd by historical factors (2001 windows).
+        6) FULL OUTER JOIN NA and Global records; LEFT JOIN daily FX for trading and dividend currencies.
+        7) Compute USD variables: prc, prc_high, prc_low, market cap (me), USD turnover (dolvol),
         USD return index (ri), dividends (split into total/cash/special); derive month-end eom.
-        7) Drop intermediates and write __comp_dsf.parquet.
+        8) Write __comp_dsf.parquet and keep one row per security-date
+           (drop_duplicate_security_dates).
 
     Output:
         Parquet: __comp_dsf.parquet (daily Compustat security observations in USD).
     """
-    (paths.interim_dir / "aux_comp_dsf.ddb").unlink(missing_ok=True)
-    con = ibis.duckdb.connect(str(paths.interim_dir / "aux_comp_dsf.ddb"), threads=os.cpu_count())
+    g_secd_path = paths.raw_table_source("comp.g_secd")
+    secd_path = paths.raw_table_source("comp.secd")
+    history_path = paths.interim_dir / "raw_data_dfs" / "__exchg_history.parquet"
+    out_path = paths.interim_dir / "__comp_dsf.parquet"
 
-    compustat_fx(paths).write_parquet(paths.interim_dir / "fx_data.parquet")
-    con.create_table("comp_g_secd", con.read_parquet(paths.raw_tables_dir / "comp_g_secd.parquet"))
-    con.create_table(
-        "__firm_shares2", con.read_parquet(paths.interim_dir / "__firm_shares2.parquet")
-    )
-    con.create_table("comp_secd", con.read_parquet(paths.raw_tables_dir / "comp_secd.parquet"))
-    con.create_table("fx", con.read_parquet(paths.interim_dir / "fx_data.parquet"))
+    # Views, not tables: the whole merge/FX/USD pipeline streams in a single
+    # pass at the final COPY instead of materializing five intermediate
+    # tables. The NASDAQ cshtrd UPDATE is folded into the
+    # __comp_dsf_na view as an equivalent CASE expression.
+    fx_daily = compustat_fx(paths)
+    with _duckdb_connect(paths) as con:
+        con.register("fx", fx_daily)
+        _register_historical_exchange_view(
+            con,
+            view_name="comp_g_secd",
+            source_path=g_secd_path,
+            history_path=history_path,
+        )
+        _register_historical_exchange_view(
+            con,
+            view_name="comp_secd",
+            source_path=secd_path,
+            history_path=history_path,
+        )
+        restore_missed_splits(con, paths, "comp_g_secd", g_secd_path)
+        restore_missed_splits(con, paths, "comp_secd", secd_path)
 
-    con.raw_sql("""
-    CREATE TABLE __comp_dsf_global AS
+        register_security_ajex_at_report(con, paths, daily=True)
+        con.execute(f"""
+    CREATE VIEW __firm_shares2 AS
+        SELECT * FROM read_parquet('{(paths.interim_dir / "__firm_shares2.parquet").as_posix()}');
+        """)
+
+        con.execute("""
+    CREATE VIEW __comp_dsf_global AS
     SELECT
         gvkey, iid, datadate, tpci, exchg, prcstd, curcdd, prccd / qunit AS prc_local, ajexdi, cshoc / 1e6 AS cshoc,
         CASE
@@ -1155,11 +2905,17 @@ def gen_comp_dsf(paths: DataPaths):
             WHEN prcstd != 5 THEN prcld / qunit
             ELSE NULL
         END AS prc_low_lcl,
-        cshtrd, (prccd / qunit) / ajexdi * trfd AS ri_local,
+        CASE
+            WHEN prcod IS NOT NULL AND prcod > 0 THEN prcod / qunit
+            ELSE NULL
+        END AS prc_open_lcl,
+        -- production SAS (Lior 15.12.2022): coalesce(trfd, 1) — a missing
+        -- total-return factor never nulls the return index
+        cshtrd, (prccd / qunit) / ajexdi * COALESCE(trfd, 1) AS ri_local,
         curcddv, div, divd, divsp
     FROM comp_g_secd;
 
-    CREATE TABLE __comp_dsf_na AS
+    CREATE VIEW __comp_dsf_na AS
     SELECT
         a.gvkey, a.iid, a.datadate, a.tpci, a.exchg, a.prcstd, a.curcdd, a.prccd AS prc_local, a.ajexdi,
         CASE
@@ -1170,29 +2926,37 @@ def gen_comp_dsf(paths: DataPaths):
             WHEN a.prcstd != 5 THEN a.prcld
             ELSE NULL
         END AS prc_low_lcl,
-        a.cshtrd, COALESCE(a.cshoc / 1e6, b.csho_fund * b.ajex_fund / a.ajexdi) AS cshoc,
-        (a.prccd / a.ajexdi * a.trfd) AS ri_local, a.curcddv, a.div, a.divd, a.divsp
+        CASE
+            WHEN a.prcod IS NOT NULL AND a.prcod > 0 THEN a.prcod
+            ELSE NULL
+        END AS prc_open_lcl,
+        -- cast back to the column type: the original UPDATE assigned the
+        -- divided value in place, implicitly rounding to DECIMAL(28,8)
+        CAST(CASE
+            WHEN a.exchg = 14 AND a.datadate <  DATE '2001-02-01' THEN a.cshtrd / 2
+            WHEN a.exchg = 14 AND a.datadate <= DATE '2001-12-31' THEN a.cshtrd / 1.8
+            WHEN a.exchg = 14 AND a.datadate <= DATE '2003-12-31' THEN a.cshtrd / 1.6
+            ELSE a.cshtrd
+        END AS DECIMAL(28, 8)) AS cshtrd,
+        COALESCE(a.cshoc / 1e6, b.csho_fund * COALESCE(r.ajex_sec / rt.ajex_sec * d.ajex_eom, b.ajex_fund) / a.ajexdi) AS cshoc,
+        (a.prccd / a.ajexdi * COALESCE(a.trfd, 1)) AS ri_local, a.curcddv, a.div, a.divd, a.divsp
     FROM comp_secd AS a
     LEFT JOIN __firm_shares2 AS b
-    ON a.gvkey = b.gvkey AND a.datadate = b.ddate;
+    ON a.gvkey = b.gvkey AND a.datadate = b.ddate
+    LEFT JOIN __sec_ajex_rep AS r
+    ON r.gvkey = a.gvkey AND r.iid = a.iid AND r.rep_eom = last_day(b.datadate)
+    LEFT JOIN __sec_ajex_rep AS rt
+    ON rt.gvkey = a.gvkey AND rt.iid = a.iid AND rt.rep_eom = last_day(a.datadate)
+    LEFT JOIN __secd_ajex_eom AS d
+    ON d.gvkey = a.gvkey AND d.iid = a.iid AND d.eom = last_day(a.datadate);
 
-    UPDATE __comp_dsf_na
-    SET cshtrd =
-        CASE
-            WHEN datadate <  DATE '2001-02-01' THEN cshtrd / 2
-            WHEN datadate <= DATE '2001-12-31' THEN cshtrd / 1.8
-            WHEN datadate <  DATE '2003-12-31' THEN cshtrd / 1.6
-            ELSE cshtrd
-        END
-    WHERE exchg = 14;
-
-    CREATE TABLE __comp_dsf1 AS
+    CREATE VIEW __comp_dsf1 AS
     SELECT *
     FROM __comp_dsf_na
     FULL OUTER JOIN __comp_dsf_global
-    USING (gvkey, iid, datadate, tpci, exchg, prcstd, curcdd, prc_local, ajexdi, prc_high_lcl, prc_low_lcl, cshtrd, cshoc, ri_local, curcddv, div, divd, divsp);
+    USING (gvkey, iid, datadate, tpci, exchg, prcstd, curcdd, prc_local, ajexdi, prc_high_lcl, prc_low_lcl, prc_open_lcl, cshtrd, cshoc, ri_local, curcddv, div, divd, divsp);
 
-    CREATE TABLE __comp_dsf2 AS
+    CREATE VIEW __comp_dsf2 AS
     SELECT a.*, b.fx AS fx, c.fx AS fx_div
     FROM __comp_dsf1 AS a
     LEFT JOIN fx AS b
@@ -1200,28 +2964,98 @@ def gen_comp_dsf(paths: DataPaths):
     LEFT JOIN fx AS c
         ON a.curcddv = c.curcdd AND a.datadate = c.datadate;
 
-    CREATE TABLE __comp_dsf3 AS
+    CREATE VIEW __comp_dsf3 AS
     SELECT
-        *,
+        * EXCLUDE (div, divd, divsp, fx_div, curcddv, prc_high_lcl, prc_low_lcl),
         prc_local    * fx AS prc,
         prc_high_lcl * fx AS prc_high,
         prc_low_lcl  * fx AS prc_low,
+        prc_open_lcl * fx AS prc_open,
         (prc_local   * fx) * cshoc AS me,
         cshtrd       * (prc_local * fx) AS dolvol,
         ri_local     * fx AS ri,
-        COALESCE(div, 0)   * fx_div AS div_tot,
-        COALESCE(divd, 0)  * fx_div AS div_cash,
-        COALESCE(divsp, 0) * fx_div AS div_spc,
+        -- A day without a dividend is 0, also for a security with no dividend
+        -- currency (fx_div is then null); only a dividend without an FX rate stays null.
+        CASE WHEN COALESCE(div, 0)   = 0 THEN 0::DOUBLE ELSE div   * fx_div END AS div_tot,
+        CASE WHEN COALESCE(divd, 0)  = 0 THEN 0::DOUBLE ELSE divd  * fx_div END AS div_cash,
+        CASE WHEN COALESCE(divsp, 0) = 0 THEN 0::DOUBLE ELSE divsp * fx_div END AS div_spc,
         last_day(datadate) AS eom
 
     FROM __comp_dsf2;
+        """)
 
-    """)
-    t = con.table("__comp_dsf3").drop(
-        ["div", "divd", "divsp", "fx_div", "curcddv", "prc_high_lcl", "prc_low_lcl"]
-    )
-    t.to_parquet(paths.interim_dir / "__comp_dsf.parquet")
-    con.disconnect()
+        # row order is not needed: every reader of __comp_dsf sorts or groups by key itself
+        con.execute("SET preserve_insertion_order = false")
+        con.execute(f"COPY (SELECT * FROM __comp_dsf3) TO '{out_path.as_posix()}' (FORMAT PARQUET)")
+
+    drop_duplicate_security_dates(paths, out_path)
+
+
+def drop_duplicate_security_dates(paths: DataPaths, file_path: Path) -> None:
+    """
+    Description:
+        Keep one row per (gvkey, iid, datadate) in the merged daily Compustat file. A
+        security-date repeats when it is in both the North America and the Global file with
+        different values (the merge joins on every column) or when a join fans out.
+
+    Steps:
+        1) Find keys held by more than one row; if there are none, leave the file as is.
+        2) Otherwise rewrite file_path. Rows with a unique key stay as they are. Of rows
+           sharing a key, keep the one with a valid price (prc_local and curcdd present,
+           prcstd in {3, 4, 10}), then the highest prcstd, then a main exchange (exch_main),
+           then the highest dolvol, then the first in the order of all columns, so the choice
+           never depends on the input order.
+
+    Output:
+        file_path with one row per (gvkey, iid, datadate).
+    """
+    data = file_path.as_posix()
+    # IS NOT DISTINCT FROM: NULL keys form one group, as in GROUP BY
+    same_key = """t.gvkey IS NOT DISTINCT FROM k.gvkey
+                    AND t.iid IS NOT DISTINCT FROM k.iid
+                    AND t.datadate IS NOT DISTINCT FROM k.datadate"""
+    with _duckdb_connect(paths) as con:
+        con.execute(f"""
+        CREATE TABLE dup_keys AS
+        SELECT gvkey, iid, datadate
+        FROM read_parquet('{data}')
+        GROUP BY gvkey, iid, datadate
+        HAVING count(*) > 1
+        """)
+        if con.execute("SELECT count(*) FROM dup_keys").fetchone()[0] == 0:
+            return
+        con.register("exchanges", comp_exchanges(paths).select(["exchg", "exch_main"]))
+        # row order is not needed (see gen_comp_dsf)
+        con.execute("SET preserve_insertion_order = false")
+        deduped = file_path.with_name(f"{file_path.stem}_deduped.parquet")
+        con.execute(f"""
+        COPY (
+            WITH kept AS (
+                SELECT DISTINCT ON (gvkey, iid, datadate) *
+                FROM (
+                    SELECT t.*, e.exch_main AS _exch_main
+                    FROM read_parquet('{data}') AS t
+                    SEMI JOIN dup_keys AS k ON {same_key}
+                    LEFT JOIN exchanges AS e USING (exchg)
+                )
+                ORDER BY gvkey, iid, datadate,
+                    -- a row gen_secd_data keeps
+                    COALESCE(prc_local IS NOT NULL AND curcdd IS NOT NULL
+                             AND prcstd IN (3, 4, 10), FALSE) DESC,
+                    -- gen_returns_df's rule, so prices and the return come from one row
+                    prcstd DESC NULLS LAST,
+                    _exch_main DESC NULLS LAST,
+                    dolvol DESC NULLS LAST,
+                    COLUMNS(* EXCLUDE (gvkey, iid, datadate))
+            )
+            SELECT t.*
+            FROM read_parquet('{data}') AS t
+            ANTI JOIN dup_keys AS k ON {same_key}
+            UNION ALL
+            SELECT * EXCLUDE (_exch_main) FROM kept
+        ) TO '{deduped.as_posix()}' (FORMAT PARQUET)
+        """)
+    deduped.replace(file_path)
 
 
 def gen_secd_data(paths: DataPaths):
@@ -1231,72 +3065,69 @@ def gen_secd_data(paths: DataPaths):
         resolving multiple daily rows and computing monthly highs/lows/divs/volume.
 
     Steps:
-        1) Read __comp_dsf.parquet into DuckDB.
-        2) Define window over {gvkey, iid, eom}.
-        3) Compute monthly aggregates at adjusted units:
+        1) Read __comp_dsf.parquet in place with DuckDB.
+        2) Compute monthly aggregates per {gvkey, iid, eom} over all daily rows, at adjusted units:
         - prc_highm/prc_lowm: month max/min using pre-adjusted local price with ajexdi.
-        - div_*m: sum of monthly dividends (by type) adjusted.
+        - div_*m: sum of monthly dividends (by type) adjusted; null when a day's dividend
+          could not be converted to USD or split-adjusted.
         - cshtrm: sum of adjusted share turnover; dolvolm: sum of USD dollar volume.
+        3) Keep valid rows (local price/currency present, prcstd in {3,4,10}) on the last valid
+        datadate in the month; scale the aggregates by each row's ajexdi.
         - source=1 to mark SECD pipeline.
-        4) Keep valid rows (local price/currency present, prcstd in {3,4,10});
-        pick the last datadate in the month.
-        5) Write to secd_data.parquet.
+        4) Write to secd_data.parquet, sorted by gvkey, iid, eom.
 
     Output:
         Parquet: secd_data.parquet (monthly aggregates from daily Compustat pipeline).
     """
-    (paths.interim_dir / "aux_msf.ddb").unlink(missing_ok=True)
-    con = ibis.duckdb.connect(str(paths.interim_dir / "aux_msf.ddb"), threads=os.cpu_count())
-    table = con.read_parquet(paths.interim_dir / "__comp_dsf.parquet")
-    window = ibis.window(group_by=["gvkey", "iid", "eom"])
-    new_table = (
-        table.mutate(
-            prc_highm=ibis.greatest(
-                (_.prc / _.ajexdi).max().over(window),
-                (_.prc_high / _.ajexdi).max().over(window),
+    dsf = (paths.interim_dir / "__comp_dsf.parquet").as_posix()
+    out = (paths.interim_dir / "secd_data.parquet").as_posix()
+    valid = "prc_local IS NOT NULL AND curcdd IS NOT NULL AND prcstd IN (3, 4, 10)"
+    with _duckdb_connect(paths) as con:
+        con.execute(f"""
+        COPY (
+            WITH monthly AS (
+                SELECT
+                    gvkey,
+                    iid,
+                    eom,
+                    GREATEST(MAX(prc / ajexdi), MAX(prc_high / ajexdi)) AS prc_high_adj,
+                    LEAST(MIN(prc / ajexdi), MIN(prc_low / ajexdi)) AS prc_low_adj,
+                    -- after gen_comp_dsf a day without a dividend is 0, so null means a
+                    -- dividend that could not be converted (no FX rate); a dividend on a day
+                    -- without ajexdi cannot be adjusted either. The month is then unknown.
+                    CASE WHEN BOOL_OR(div_tot IS NULL OR (div_tot != 0 AND ajexdi IS NULL)) THEN NULL
+                         ELSE SUM(div_tot / ajexdi) END AS div_tot_adj,
+                    CASE WHEN BOOL_OR(div_cash IS NULL OR (div_cash != 0 AND ajexdi IS NULL)) THEN NULL
+                         ELSE SUM(div_cash / ajexdi) END AS div_cash_adj,
+                    CASE WHEN BOOL_OR(div_spc IS NULL OR (div_spc != 0 AND ajexdi IS NULL)) THEN NULL
+                         ELSE SUM(div_spc / ajexdi) END AS div_spc_adj,
+                    SUM(cshtrd / ajexdi) AS cshtr_adj,
+                    SUM(dolvol) AS dolvol,
+                    MAX(datadate) FILTER (WHERE {valid}) AS max_date
+                FROM read_parquet('{dsf}')
+                GROUP BY gvkey, iid, eom
             )
-            * _.ajexdi,
-            prc_lowm=ibis.least(
-                (_.prc / _.ajexdi).min().over(window),
-                (_.prc_low / _.ajexdi).min().over(window),
-            )
-            * _.ajexdi,
-            div_totm=(_.div_tot / _.ajexdi).sum().over(window) * _.ajexdi,
-            div_cashm=(_.div_cash / _.ajexdi).sum().over(window) * _.ajexdi,
-            div_spcm=(_.div_spc / _.ajexdi).sum().over(window) * _.ajexdi,
-            cshtrm=(_.cshtrd / _.ajexdi).sum().over(window) * _.ajexdi,
-            dolvolm=_.dolvol.sum().over(window),
-            source=1,
-        )
-        .filter((_.prc_local.notnull()) & (_.curcdd.notnull()) & (_.prcstd.isin([3, 4, 10])))
-        .mutate(max_date=_.datadate.max().over(window))
-        .filter(_.max_date == _.datadate)
-        .drop(
-            [
-                "cshtrd",
-                "div_tot",
-                "div_cash",
-                "div_spc",
-                "dolvol",
-                "prc_high",
-                "prc_low",
-                "max_date",
-            ]
-        )
-        .rename(
-            {
-                "div_tot": "div_totm",
-                "div_cash": "div_cashm",
-                "div_spc": "div_spcm",
-                "dolvol": "dolvolm",
-                "prc_high": "prc_highm",
-                "prc_low": "prc_lowm",
-            }
-        )
-        .order_by(["gvkey", "iid", "eom"])
-    )
-    new_table.to_parquet(paths.interim_dir / "secd_data.parquet")
-    con.disconnect()
+            SELECT
+                d.* EXCLUDE (cshtrd, div_tot, div_cash, div_spc, dolvol, prc_high, prc_low),
+                m.prc_high_adj * d.ajexdi AS prc_high,
+                m.prc_low_adj * d.ajexdi AS prc_low,
+                m.div_tot_adj * d.ajexdi AS div_tot,
+                m.div_cash_adj * d.ajexdi AS div_cash,
+                m.div_spc_adj * d.ajexdi AS div_spc,
+                m.cshtr_adj * d.ajexdi AS cshtrm,
+                m.dolvol,
+                1 AS source
+            FROM read_parquet('{dsf}') AS d
+            -- IS NOT DISTINCT FROM: NULL keys form one group, as in GROUP BY
+            JOIN monthly AS m
+                ON d.gvkey IS NOT DISTINCT FROM m.gvkey
+                AND d.iid IS NOT DISTINCT FROM m.iid
+                AND d.eom IS NOT DISTINCT FROM m.eom
+                AND d.datadate = m.max_date
+            WHERE {valid}
+            ORDER BY d.gvkey, d.iid, d.eom
+        ) TO '{out}' (FORMAT PARQUET)
+        """)
 
 
 def gen_secm_data(paths: DataPaths):
@@ -1306,40 +3137,34 @@ def gen_secm_data(paths: DataPaths):
         harmonize units, convert to USD, and output month-end rows.
 
     Steps:
-        1) Materialize daily FX as fx_data.parquet; register SECM, firm-shares, and FX in DuckDB.
+        1) Build daily FX in Polars (DuckDB reads the frame directly); read SECM and firm-shares
+        in place with DuckDB.
         2) In CTE:
         - Map SECM fields to local price/hi/low/ajex, compute cshoc fallback from firm-shares,
             adjust NASDAQ cshtrm by historical factors.
-        - Join FX for trading and dividend currencies; compute ri_local.
-        3) Project to final fields: USD prc, prc_high/low, ME, dolvol, RI, total dividends (cash/special null),
+        - Join FX for trading and dividend currencies; compute ri_local with the
+            production coalesce(trfm, 1).
+        3) Project to final fields: USD prc, prc_high/low, ME, dolvol, RI, total dividends (0 without a
+        dividend; cash/special 0 then too, otherwise null),
         prcstd=10, source=0, and eom=last_day(datadate).
         4) Write to secm_data.parquet.
 
     Output:
         Parquet: secm_data.parquet (monthly Compustat SECM-based observations in USD).
     """
-    (paths.interim_dir / "aux_comp_secm.ddb").unlink(missing_ok=True)
-    con = ibis.duckdb.connect(str(paths.interim_dir / "aux_comp_secm.ddb"), threads=os.cpu_count())
-
-    compustat_fx(paths).rename({"datadate": "date"}).write_parquet(
-        paths.interim_dir / "fx_data.parquet"
-    )
-    con.create_table(
-        "comp_secm",
-        con.read_parquet(paths.raw_tables_dir / "comp_secm.parquet"),
-        overwrite=True,
-    )
-    con.create_table(
-        "__firm_shares2",
-        con.read_parquet(paths.interim_dir / "__firm_shares2.parquet"),
-        overwrite=True,
-    )
-    con.create_table("fx", con.read_parquet(paths.interim_dir / "fx_data.parquet"), overwrite=True)
-
-    con.raw_sql("""
-        DROP TABLE IF EXISTS __comp_secm2;
-
-        CREATE TABLE __comp_secm2 AS
+    firm_shares2 = (paths.interim_dir / "__firm_shares2.parquet").as_posix()
+    out = (paths.interim_dir / "secm_data.parquet").as_posix()
+    with _duckdb_connect(paths) as con:
+        con.register("fx", compustat_fx(paths).rename({"datadate": "date"}))
+        _register_historical_exchange_view(
+            con,
+            view_name="comp_secm",
+            source_path=paths.raw_tables_dir / "comp_secm.parquet",
+            history_path=paths.interim_dir / "raw_data_dfs" / "__exchg_history.parquet",
+        )
+        register_security_ajex_at_report(con, paths)
+        con.execute(f"""
+        COPY (
         WITH base AS (
         SELECT
             a.gvkey, a.iid, a.datadate, last_day(a.datadate) AS eom, a.tpci, a.exchg, a.dvpsxm,
@@ -1348,19 +3173,22 @@ def gen_secm_data(paths: DataPaths):
             a.prchm        AS prc_high_local,
             a.prclm        AS prc_low_local,
             a.ajexm        AS ajexdi,
-            coalesce(a.cshom/1e6, a.csfsm/1e3, a.cshoq, b.csho_fund * b.ajex_fund / a.ajexm) AS cshoc,
+            coalesce(a.cshom/1e6, a.csfsm/1e3, a.cshoq, b.csho_fund * COALESCE(r.ajex_sec, b.ajex_fund) / a.ajexm) AS cshoc,
             CASE
             WHEN a.exchg = 14 AND a.datadate <  DATE '2001-02-01' THEN a.cshtrm/2
             WHEN a.exchg = 14 AND a.datadate <= DATE '2001-12-31' THEN a.cshtrm/1.8
-            WHEN a.exchg = 14 AND a.datadate <  DATE '2003-12-31' THEN a.cshtrm/1.6
+            WHEN a.exchg = 14 AND a.datadate <= DATE '2003-12-31' THEN a.cshtrm/1.6
             ELSE a.cshtrm
             END AS cshtrm,
             CASE WHEN a.curcdm    = 'USD' THEN 1 ELSE c.fx END AS fx,
             CASE WHEN a.curcddvm  = 'USD' THEN 1 ELSE d.fx END AS fx_div,
-            a.prccm / a.ajexm * a.trfm AS ri_local
+            -- production SAS (Lior 21.12.2022): coalesce(trfm, 1), matching daily
+            a.prccm / a.ajexm * coalesce(a.trfm, 1) AS ri_local
         FROM comp_secm AS a
-        LEFT JOIN __firm_shares2 AS b
+        LEFT JOIN read_parquet('{firm_shares2}') AS b
             ON a.gvkey    = b.gvkey  AND a.datadate = b.ddate
+        LEFT JOIN __sec_ajex_rep AS r
+            ON r.gvkey = a.gvkey AND r.iid = a.iid AND r.rep_eom = last_day(b.datadate)
         LEFT JOIN fx AS c
             ON a.curcdm   = c.curcdd AND a.datadate = c.date
         LEFT JOIN fx AS d
@@ -1377,12 +3205,14 @@ def gen_secm_data(paths: DataPaths):
         prc_local      * fx * cshoc        AS me,
         cshtrm         * fx * prc_local    AS dolvol,
         ri_local       * fx                AS ri,
-        dvpsxm         * fx_div            AS div_tot,
-        NULL::DOUBLE                       AS div_cash,
-        NULL::DOUBLE                       AS div_spc
-        FROM base;
-    """)
-    con.table("__comp_secm2").to_parquet(paths.interim_dir / "secm_data.parquet")
+        CASE WHEN COALESCE(dvpsxm, 0) = 0 THEN 0::DOUBLE ELSE dvpsxm * fx_div END AS div_tot,
+        -- SECM has no cash/special split: 0 without a dividend, unknown with one
+        CASE WHEN COALESCE(dvpsxm, 0) = 0 THEN 0::DOUBLE END AS div_cash,
+        CASE WHEN COALESCE(dvpsxm, 0) = 0 THEN 0::DOUBLE END AS div_spc
+        FROM base
+        WHERE prc_local IS NOT NULL AND curcdd IS NOT NULL
+        ) TO '{out}' (FORMAT PARQUET)
+        """)
 
 
 def gen_comp_msf(paths: DataPaths):
@@ -1393,11 +3223,11 @@ def gen_comp_msf(paths: DataPaths):
 
     Steps:
         1) Ensure secd_data.parquet and secm_data.parquet exist (run gen_secd_data/gen_secm_data).
-        2) Load both; select a common column set and cast types consistently.
+        2) Read both in place; select a common column set and cast types consistently.
         3) UNION the two sources; for each {gvkey,iid,eom} window count n rows.
         4) Keep either the single row (n=1) or, if n=2, prefer source=1 (SECD).
         5) Drop helper columns and deduplicate on {gvkey, iid, eom}, keeping the
-           row with the latest datadate (closest to month-end).
+           row with the latest datadate (closest to month-end), then the highest prcstd.
         6) Write to __comp_msf.parquet.
 
     Output:
@@ -1431,38 +3261,33 @@ def gen_comp_msf(paths: DataPaths):
         "prcstd",
         "source",
     ]
-    (paths.interim_dir / "aux_msf.ddb").unlink(missing_ok=True)
-    con = ibis.duckdb.connect(str(paths.interim_dir / "aux_msf.ddb"), threads=os.cpu_count())
-    secd = (
-        con.read_parquet(paths.interim_dir / "secd_data.parquet")
-        .select(common_vars)
-        .cast({"ajexdi": "float", "prc_local": "float"})
+    cols = ", ".join(
+        f"CAST({c} AS DOUBLE) AS {c}" if c in ("ajexdi", "prc_local") else c for c in common_vars
     )
-    secm = (
-        con.read_parquet(paths.interim_dir / "secm_data.parquet")
-        .select(common_vars)
-        .cast({"ajexdi": "float", "prc_local": "float"})
-    )
-    window = ibis.window(group_by=["gvkey", "iid", "eom"], order_by="datadate")
-    # Deterministic dedup: keep latest datadate per {gvkey, iid, eom}.
-    # Investigation (issue #69) found 0 duplicates in current data, but the
-    # original .distinct() was non-deterministic — different runs/engines could
-    # pick different rows if duplicates appear in a future data vintage.
-    dedup_window = ibis.window(
-        group_by=["gvkey", "iid", "eom"],
-        order_by=ibis.desc("datadate"),
-    )
-    __comp_msf = (
-        secd.union(secm)
-        .mutate(n=_.gvkey.count().over(window))
-        .filter([(_.n == 1) | ((_.n == 2) & (_.source == 1))])
-        .drop(["n", "source"])
-        .mutate(_rn=ibis.row_number().over(dedup_window))
-        .filter(_._rn == 0)
-        .drop("_rn")
-    )
-    __comp_msf.to_parquet(paths.interim_dir / "__comp_msf.parquet")
-    con.disconnect()
+    secd = (paths.interim_dir / "secd_data.parquet").as_posix()
+    secm = (paths.interim_dir / "secm_data.parquet").as_posix()
+    out = (paths.interim_dir / "__comp_msf.parquet").as_posix()
+    # Deterministic dedup (issue #69): keep the latest datadate per {gvkey, iid, eom},
+    # then the highest prcstd, the prepare_comp_sf rule.
+    with _duckdb_connect(paths) as con:
+        con.execute(f"""
+        COPY (
+            WITH counted AS (
+                SELECT *, COUNT(gvkey) OVER (PARTITION BY gvkey, iid, eom) AS n
+                FROM (
+                    SELECT {cols} FROM read_parquet('{secd}')
+                    UNION ALL
+                    SELECT {cols} FROM read_parquet('{secm}')
+                )
+            )
+            SELECT * EXCLUDE (n, source)
+            FROM counted
+            WHERE n = 1 OR (n = 2 AND source = 1)
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY gvkey, iid, eom ORDER BY datadate DESC, prcstd DESC
+            ) = 1
+        ) TO '{out}' (FORMAT PARQUET)
+        """)
 
 
 def comp_exchanges(paths: DataPaths):
@@ -1528,12 +3353,19 @@ def comp_exchanges(paths: DataPaths):
         WHERE excntry IS NOT NULL AND exchg IS NOT NULL
         GROUP BY exchg
         """
+    # US exchange codes 15, 16, 17, 18, 21 are in `special_exchanges` (normally
+    # excluded), but they are legitimate US exchanges, so for excntry == 'USA'
+    # they are treated as a main exchange. Mirrors the SAS manual change
+    # (project_macros.sas, 30-12-2025).
+    us_override_exchanges = [15, 16, 17, 18, 21]
     exch_exp = (
-        pl.when(
-            (col("excntry") != "multi national") & (col("exchg").is_in(special_exchanges).not_())
-        )
+        pl.when(col("excntry") == "multi national")
+        .then(pl.lit(0))
+        .when((col("excntry") == "USA") & col("exchg").is_in(us_override_exchanges))
         .then(pl.lit(1))
-        .otherwise(pl.lit(0))
+        .when(col("exchg").is_in(special_exchanges))
+        .then(pl.lit(0))
+        .otherwise(pl.lit(1))
         .alias("exch_main")
     )
     comp_r_ex_codes = pl.read_parquet(
@@ -1555,100 +3387,104 @@ def comp_exchanges(paths: DataPaths):
 def add_primary_sec(paths: DataPaths, data_path, datevar, file_name):
     """
     Description:
-        Flag primary securities by joining Compustat primary-history tables (ROW/USA/CAN)
-        onto a security-level dataset and comparing iid to recorded primary identifiers
-        over valid date ranges. Falls back to company header when history is missing.
+        Flag primary securities: iid equals the primary iid that Compustat's primary-issue
+        history (ROW/USA/CAN) records for the date, or the company header's when no history
+        record covers the date.
 
     Steps:
-        1) Open DuckDB; read: data_path, __prihistrow/usa/can, and __header (prirow/priusa/prican).
-        2) Range-join each PRI table on {gvkey} where datevar ∈ [effdate, thrudate]; drop join keys.
-        3) Left-join header; coalesce prihist* with pri* when historical value is null.
-        4) Compute primary_sec = 1 if iid matches any of {prihistrow, prihistusa, prihistcan}; else 0.
-        5) Deduplicate on (gvkey, iid, datadate), preferring primary_sec=1 when
-           range-join fan-out produces conflicting classifications; sort and write file_name.
+        1) Per (gvkey, iid, datevar), range-join the three histories and the header on the
+           key columns only; primary_sec = 1 if iid matches any region.
+        2) Join primary_sec back onto the full rows, keep one row per (gvkey, iid, datevar)
+           and write file_name sorted by (gvkey, iid, datevar). The daily input is already
+           unique (drop_duplicate_security_dates); this catches a key repeated by a later
+           join or on the monthly path. Of rows sharing a key, keep the one with a valid
+           price (prc_local and curcdd present, prcstd in {3, 4, 10}), then the highest
+           prcstd, then a main exchange (exch_main), then the highest dolvol; any remaining
+           tie goes to the first row in the order of all columns, as in
+           drop_duplicate_security_dates.
 
     Output:
-        Parquet at file_name with a new integer column primary_sec ∈ {0,1}.
+        Parquet at file_name: one row per (gvkey, iid, datevar) of the input, plus an
+        integer column primary_sec ∈ {0,1}.
     """
-    (paths.interim_dir / "aux_prim_sec.ddb").unlink(missing_ok=True)
-    con = duckdb.connect(str(paths.interim_dir / "aux_prim_sec.ddb"))
     raw_data_dfs = paths.interim_dir / "raw_data_dfs"
-    data_path_posix = Path(data_path).as_posix()
-    prihistrow_path = (raw_data_dfs / "__prihistrow.parquet").as_posix()
-    prihistusa_path = (raw_data_dfs / "__prihistusa.parquet").as_posix()
-    prihistcan_path = (raw_data_dfs / "__prihistcan.parquet").as_posix()
-    header_path = (raw_data_dfs / "__header.parquet").as_posix()
-    file_name_posix = Path(file_name).as_posix()
-    con.execute(f"""
-        CREATE OR REPLACE TABLE __data2 AS
-        WITH data AS (
-            SELECT * FROM read_parquet('{data_path_posix}')
-            ORDER BY gvkey, iid, datadate
-        ),
-        prihistrow AS (
-            SELECT * FROM read_parquet('{prihistrow_path}')
-            ORDER BY gvkey, effdate
-        ),
-        prihistusa AS (
-            SELECT * FROM read_parquet('{prihistusa_path}')
-            ORDER BY gvkey, effdate
-        ),
-        prihistcan AS (
-            SELECT * FROM read_parquet('{prihistcan_path}')
-            ORDER BY gvkey, effdate
-        ),
-        header AS (
-            SELECT * FROM read_parquet('{header_path}')
-            ORDER BY gvkey
-        ),
-        __data1 AS (
-            SELECT DISTINCT
-                a.*,
-                COALESCE(b.prihistrow, e.prirow)  AS prihistrow,
-                COALESCE(c.prihistusa, e.priusa)  AS prihistusa,
-                COALESCE(d.prihistcan, e.prican)  AS prihistcan
-            FROM data AS a
-            LEFT JOIN prihistrow AS b
-                ON a.gvkey = b.gvkey
-                AND a.{datevar} BETWEEN b.effdate AND COALESCE(b.thrudate, DATE '2262-04-11')
-            LEFT JOIN prihistusa AS c
-                ON a.gvkey = c.gvkey
-                AND a.{datevar} BETWEEN c.effdate AND COALESCE(c.thrudate, DATE '2262-04-11')
-            LEFT JOIN prihistcan AS d
-                ON a.gvkey = d.gvkey
-                AND a.{datevar} BETWEEN d.effdate AND COALESCE(d.thrudate, DATE '2262-04-11')
-            LEFT JOIN header AS e
-                ON a.gvkey = e.gvkey
-        )
-        SELECT
-            * EXCLUDE (prihistrow, prihistusa, prihistcan),
-            CASE
-                WHEN iid IS NOT NULL
-                    AND COALESCE(
-                        (iid = prihistrow) OR (iid = prihistusa) OR (iid = prihistcan),
-                        FALSE
-                        )
-                THEN 1
-                ELSE 0
-            END AS primary_sec
-        FROM __data1
-        ORDER BY gvkey, iid, datadate;
-
-        -- Deterministic dedup: prefer primary_sec=1 when range-join fan-out
-        -- produces conflicting classifications for the same (gvkey, iid, datadate).
-        -- Investigation (issue #69) found 40 affected groups in current data,
-        -- all for gvkey 327360 (iids 02W, 38W) where overlapping prihist records
-        -- yield both primary_sec=0 and primary_sec=1 for the same observation.
-        -- Preferring primary_sec=1 avoids wrongly excluding primary securities.
+    data = Path(data_path).as_posix()
+    prihistrow, prihistusa, prihistcan, header = (
+        (raw_data_dfs / f"{name}.parquet").as_posix()
+        for name in ("__prihistrow", "__prihistusa", "__prihistcan", "__header")
+    )
+    with _duckdb_connect(paths) as con:
+        # insertion-order preservation is irrelevant under an explicit ORDER BY and only
+        # inflates the sort's memory
+        con.execute("SET preserve_insertion_order = false")
+        con.execute(f"""
         COPY (
-            SELECT DISTINCT ON (gvkey, iid, {datevar}) *
-            FROM __data2
-            ORDER BY gvkey, iid, {datevar}, primary_sec DESC
-        ) TO '{file_name_posix}' (FORMAT parquet);
-    """)
-
-    con.close()
-    (paths.interim_dir / "aux_prim_sec.ddb").unlink(missing_ok=True)
+            WITH flags AS (
+                -- overlapping history records can match a security-date more than once
+                -- with conflicting answers; primary wins (issue #69)
+                SELECT
+                    a.gvkey, a.iid, a.{datevar},
+                    MAX(CASE WHEN a.iid IN (
+                            COALESCE(b.prihistrow, e.prirow),
+                            COALESCE(c.prihistusa, e.priusa),
+                            COALESCE(d.prihistcan, e.prican))
+                        THEN 1 ELSE 0 END) AS primary_sec
+                FROM read_parquet('{data}') AS a
+                LEFT JOIN read_parquet('{prihistrow}') AS b
+                    ON a.gvkey = b.gvkey
+                    AND a.{datevar} BETWEEN b.effdate AND COALESCE(b.thrudate, DATE '2262-04-11')
+                LEFT JOIN read_parquet('{prihistusa}') AS c
+                    ON a.gvkey = c.gvkey
+                    AND a.{datevar} BETWEEN c.effdate AND COALESCE(c.thrudate, DATE '2262-04-11')
+                LEFT JOIN read_parquet('{prihistcan}') AS d
+                    ON a.gvkey = d.gvkey
+                    AND a.{datevar} BETWEEN d.effdate AND COALESCE(d.thrudate, DATE '2262-04-11')
+                LEFT JOIN read_parquet('{header}') AS e
+                    ON a.gvkey = e.gvkey
+                GROUP BY a.gvkey, a.iid, a.{datevar}
+            ),
+            dup_keys AS (
+                SELECT gvkey, iid, {datevar}
+                FROM read_parquet('{data}')
+                GROUP BY gvkey, iid, {datevar}
+                HAVING count(*) > 1
+            ),
+            -- of rows sharing a key, keep one by the rule in the docstring; ordering every
+            -- column is costly, so only the rows of duplicated keys go through it
+            deduped AS (
+                SELECT t.*
+                FROM read_parquet('{data}') AS t
+                -- IS NOT DISTINCT FROM: NULL keys form one group, as in GROUP BY
+                ANTI JOIN dup_keys AS k
+                    ON t.gvkey IS NOT DISTINCT FROM k.gvkey
+                    AND t.iid IS NOT DISTINCT FROM k.iid
+                    AND t.{datevar} IS NOT DISTINCT FROM k.{datevar}
+                UNION ALL
+                (SELECT DISTINCT ON (t.gvkey, t.iid, t.{datevar}) t.*
+                 FROM read_parquet('{data}') AS t
+                 SEMI JOIN dup_keys AS k
+                     ON t.gvkey IS NOT DISTINCT FROM k.gvkey
+                     AND t.iid IS NOT DISTINCT FROM k.iid
+                     AND t.{datevar} IS NOT DISTINCT FROM k.{datevar}
+                 ORDER BY gvkey, iid, {datevar},
+                     -- a row gen_secd_data keeps
+                     COALESCE(prc_local IS NOT NULL AND curcdd IS NOT NULL
+                              AND prcstd IN (3, 4, 10), FALSE) DESC,
+                     -- gen_returns_df's rule, so prices and the return come from one row
+                     prcstd DESC NULLS LAST,
+                     exch_main DESC NULLS LAST,
+                     dolvol DESC NULLS LAST,
+                     COLUMNS(* EXCLUDE (gvkey, iid, {datevar})))
+            )
+            SELECT deduped.*, flags.primary_sec
+            FROM deduped
+            JOIN flags
+                ON deduped.gvkey IS NOT DISTINCT FROM flags.gvkey
+                AND deduped.iid IS NOT DISTINCT FROM flags.iid
+                AND deduped.{datevar} IS NOT DISTINCT FROM flags.{datevar}
+            ORDER BY deduped.gvkey, deduped.iid, deduped.{datevar}
+        ) TO '{Path(file_name).as_posix()}' (FORMAT PARQUET)
+        """)
 
 
 def load_rf_and_exchange_data(paths: DataPaths):
@@ -1665,12 +3501,12 @@ def load_rf_and_exchange_data(paths: DataPaths):
         Tuple of (crsp_mcti LazyFrame, ff_factors_monthly LazyFrame, exchanges DataFrame).
     """
     crsp_mcti = (
-        pl.read_parquet(paths.interim_dir / "raw_data_dfs" / "crsp_mcti_t30ret.parquet")
+        pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "crsp_mcti_t30ret.parquet")
         .with_columns(merge_aux=gen_MMYY_column("caldt"))
         .drop("caldt")
     )
     ff_factors_monthly = (
-        pl.read_parquet(paths.interim_dir / "raw_data_dfs" / "ff_factors_monthly.parquet")
+        pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "ff_factors_monthly.parquet")
         .with_columns(merge_aux=gen_MMYY_column("date"))
         .drop("date")
     )
@@ -1690,7 +3526,8 @@ def gen_returns_df(paths: DataPaths, freq):
            {gvkey,iid,datadate} keeping highest prcstd (best data quality); sort.
         3) Compute ret and ret_local as pct_change of ri and ri_local over (gvkey,iid).
         4) If iid unchanged but currency changed, set ret_local = ret (reset local base).
-        5) Null-out ±∞/NaN returns; select core columns and collect.
+        5) Null-out ±∞/NaN returns (undefined pct_change, e.g. from a zero prior price);
+           select core columns.
 
     Output:
         Polars DataFrame with {gvkey,iid,datadate,ret,ret_local,ret_lag_dif}.
@@ -1722,6 +3559,7 @@ def gen_returns_df(paths: DataPaths, freq):
             lagged_iid=col("iid").shift(1).over(["gvkey", "iid"]),
             lagged_curcdd=col("curcdd").shift(1).over(["gvkey", "iid"]),
         )
+        .pipe(correct_source_switch_returns, paths, freq)
         .with_columns(
             ret_local=pl.when(
                 (col("iid") == col("lagged_iid")) & (col("curcdd") != col("lagged_curcdd"))
@@ -1730,6 +3568,10 @@ def gen_returns_df(paths: DataPaths, freq):
             .otherwise(col("ret_local"))
         )
         .with_columns(
+            # Null only ±inf/NaN (an undefined pct_change, e.g. from a zero prior
+            # price). No magnitude filter: the production SAS never screens raw
+            # ret/ret_local — extreme returns are handled downstream by the
+            # winsorized ret_exc_wins column and the return-cutoff clipping.
             ret_local=pl.when(col("ret_local").is_infinite() | col("ret_local").is_nan())
             .then(None)
             .otherwise(col("ret_local")),
@@ -1749,13 +3591,26 @@ def gen_delist_df(paths: DataPaths, __returns):
 
     Steps:
         1) From __returns, keep final nonzero/non-null ret_local per (gvkey,iid).
-        2) Join __sec_info to get secstat/dlrsni; keep inactive (secstat='I').
+        2) Join __sec_info to get secstat/dlrsni/dldtei; keep inactive securities
+           whose vendor inactivation date falls within the downloaded panel.
         3) Map delisting code {02,03} → dlret = -0.30 else 0.0; rename columns.
 
     Output:
         DataFrame {gvkey,iid,date_delist,dlret} for use in delisting adjustments.
+
+    Note:
+        `dldtei` is compared against the end of the whole panel, not against the
+        security's own last observation. Compustat sets the inactivation date
+        *after* the final observation in 99.3% of delistings (732 of 737 sampled
+        on WRDS, median 2 days in North America and 5 days globally), so a
+        per-security comparison never fires: it suppressed both the truncation and
+        the -0.30 delisting return for nearly every delisting. The panel-wide test
+        still blocks the case it was written for — a security that goes inactive
+        after the downloaded window, which must not have its final weeks truncated
+        or a delisting return applied early.
     """
     __sec_info = pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "__sec_info.parquet")
+    panel_end = __returns["datadate"].max()
     __delist = (
         __returns.lazy()
         .filter((col("ret_local").is_not_null()) & (col("ret_local") != 0.0))
@@ -1764,7 +3619,10 @@ def gen_delist_df(paths: DataPaths, __returns):
         .unique(["gvkey", "iid"], keep="last")
         .join(__sec_info, how="left", on=["gvkey", "iid"])
         .rename({"datadate": "date_delist"})
-        .filter(col("secstat") == "I")
+        .filter(
+            (col("secstat") == "I")
+            & (col("dldtei").is_null() | (col("dldtei") <= pl.lit(panel_end)))
+        )
         .with_columns(
             dlret=pl.when(col("dlrsni").is_in(["02", "03"]))
             .then(pl.lit(-0.3))
@@ -1790,10 +3648,10 @@ def gen_temporary_sf(paths: DataPaths, freq, __returns, __delist):
     Output:
         Polars LazyFrame with returns adjusted for delisting.
     """
-    base = pl.read_parquet(paths.interim_dir / f"__comp_{freq}sf.parquet")
+    base = pl.scan_parquet(paths.interim_dir / f"__comp_{freq}sf.parquet")
     temp_sf = (
-        base.join(__returns, how="left", on=["gvkey", "iid", "datadate"])
-        .join(__delist, how="left", on=["gvkey", "iid"])
+        base.join(__returns.lazy(), how="left", on=["gvkey", "iid", "datadate"])
+        .join(__delist.lazy(), how="left", on=["gvkey", "iid"])
         .filter((col("datadate") <= col("date_delist")) | (col("date_delist").is_null()))
         .with_columns(
             ret=pl.when(col("datadate") == col("date_delist"))
@@ -1808,7 +3666,9 @@ def gen_temporary_sf(paths: DataPaths, freq, __returns, __delist):
     return temp_sf
 
 
-def add_rf_and_exchange_data_to_temporary_sf(paths: DataPaths, freq, temp_sf):
+def add_rf_and_exchange_data_to_temporary_sf(
+    paths: DataPaths, freq, temp_sf, bypass_crsp: bool = False
+):
     """
     Description:
         Append T-bill / RF and exchange metadata to the temp security file; compute excess returns.
@@ -1818,11 +3678,41 @@ def add_rf_and_exchange_data_to_temporary_sf(paths: DataPaths, freq, temp_sf):
         2) Compute ret_exc = ret − (t30ret or rf)/scale, with scale=1 (m) or 21 (d).
         3) Cast exchg to int64 and join exchange-country mapping.
 
+    When ``bypass_crsp`` is True the CRSP 30y T-bill (t30ret) is unavailable, so
+    excess returns use the FF risk-free rate with a last-available-month fallback
+    for recent dates not yet published by FF:
+    ``ret_exc = ret − coalesce(rf, last_rf)/scale``. This mirrors the SAS
+    ``bypass_crsp`` path (``coalesce(c.rf, &lffm.)``). See config.BYPASS_CRSP.
+
     Output:
         Polars LazyFrame temp_sf with ret_exc and exchange info attached.
     """
-    crsp_mcti, ff_factors_monthly, __exchanges = load_rf_and_exchange_data(paths)
     scale = 1 if (freq == "m") else 21
+
+    if bypass_crsp:
+        ff_factors_monthly = add_MMYY_column_drop_original(
+            pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "ff_factors_monthly.parquet"),
+            "date",
+        ).collect()
+        # Last available FF risk-free rate (highest month index), used as a
+        # fallback for recent dates FF has not yet published.
+        last_rf = (
+            ff_factors_monthly.sort("merge_aux").select(pl.col("rf").last()).item()
+            if ff_factors_monthly.height > 0
+            else None
+        )
+        __exchanges = comp_exchanges(paths)
+        temp_sf = (
+            temp_sf.with_columns(merge_aux=gen_MMYY_column("datadate"))
+            .join(ff_factors_monthly.lazy(), how="left", on="merge_aux")
+            .with_columns(ret_exc=col("ret") - pl.coalesce(["rf", pl.lit(last_rf)]) / scale)
+            .drop(["merge_aux", "rf"])
+            .with_columns(col("exchg").cast(pl.Int64))
+            .join(__exchanges.lazy(), how="left", on=["exchg"])
+        )
+        return temp_sf
+
+    crsp_mcti, ff_factors_monthly, __exchanges = load_rf_and_exchange_data(paths)
     temp_sf = (
         temp_sf.with_columns(merge_aux=gen_MMYY_column("datadate"))
         .join(crsp_mcti, how="left", on="merge_aux")
@@ -1830,35 +3720,75 @@ def add_rf_and_exchange_data_to_temporary_sf(paths: DataPaths, freq, temp_sf):
         .with_columns(ret_exc=col("ret") - pl.coalesce(["t30ret", "rf"]) / scale)
         .drop(["merge_aux", "rf", "t30ret"])
         .with_columns(col("exchg").cast(pl.Int64))
-        .join(__exchanges, how="left", on=["exchg"])
+        .join(__exchanges.lazy(), how="left", on=["exchg"])
     )
     return temp_sf
 
 
-def process_comp_sf1(paths: DataPaths, freq):
+def process_comp_sf1(paths: DataPaths, freq, bypass_crsp: bool = False):
     """
     Description:
         Full pipeline to build Compustat monthly or daily security files with returns,
-        excess returns, exchange flags, and primary_sec indicator.
+        excess returns, exchange flags, and primary_sec indicator.  For daily
+        frequency, also computes the Lou, Polk, and Skouras (2019) overnight /
+        intraday decomposition in both USD and local currency:
+
+            ret_intraday       = prc / prc_open - 1
+            ret_overnight      = (1 + ret) / (1 + ret_intraday) - 1
+            ret_intraday_local = ret_intraday   # FX cancels in open/close ratio
+            ret_overnight_local = (1 + ret_local) / (1 + ret_intraday_local) - 1
+
+        so that (1 + ret_intraday)(1 + ret_overnight) = (1 + ret) and
+        (1 + ret_intraday_local)(1 + ret_overnight_local) = (1 + ret_local).
 
     Steps:
         1) If monthly, run gen_comp_msf() to ensure comp_msf/parquets exist.
         2) Compute __returns → gen_delist_df → gen_temporary_sf.
         3) Add RF/exchange metadata; write __comp_sf2.parquet.
-        4) Call add_primary_sec(...) to add primary_sec and write final comp_{freq}sf.parquet.
+        4) For daily, compute LPS (2019) overnight/intraday return decomposition
+           (USD and local) when prc_open is available.
+        5) Call add_primary_sec(...) to add primary_sec and write final comp_{freq}sf.parquet.
+
+    When ``bypass_crsp`` is True, excess returns use the FF risk-free rate (with a
+    last-month fallback) instead of the CRSP 30y T-bill. See config.BYPASS_CRSP.
 
     Output:
-        comp_msf.parquet or comp_dsf.parquet with enriched fields (ret_exc, primary_sec, etc.).
+        comp_msf.parquet or comp_dsf.parquet with enriched fields (ret_exc,
+        primary_sec, and for daily: ret_intraday, ret_overnight,
+        ret_intraday_local, ret_overnight_local).
     """
-    # Eager mode is faster here
     if freq == "m":
         gen_comp_msf(paths)
     __returns = gen_returns_df(paths, freq)
     __delist = gen_delist_df(paths, __returns)
     __comp_sf2 = gen_temporary_sf(paths, freq, __returns, __delist)
-    __comp_sf2 = add_rf_and_exchange_data_to_temporary_sf(paths, freq, __comp_sf2)
-    __comp_sf2.write_parquet(paths.interim_dir / "__comp_sf2.parquet")
-    del __comp_sf2
+    __comp_sf2 = add_rf_and_exchange_data_to_temporary_sf(
+        paths, freq, __comp_sf2, bypass_crsp=bypass_crsp
+    )
+
+    if freq == "d" and "prc_open" in __comp_sf2.collect_schema().names():
+        __comp_sf2 = (
+            __comp_sf2.with_columns(
+                ret_intraday=pl.when((col("prc_open") > 0) & (col("prc") > 0))
+                .then(col("prc") / col("prc_open") - 1)
+                .otherwise(fl_none()),
+            )
+            .with_columns(
+                ret_overnight=pl.when(col("ret_intraday").is_not_null() & col("ret").is_not_null())
+                .then((1 + col("ret")) / (1 + col("ret_intraday")) - 1)
+                .otherwise(fl_none()),
+                ret_intraday_local=col("ret_intraday"),
+            )
+            .with_columns(
+                ret_overnight_local=pl.when(
+                    col("ret_intraday_local").is_not_null() & col("ret_local").is_not_null()
+                )
+                .then((1 + col("ret_local")) / (1 + col("ret_intraday_local")) - 1)
+                .otherwise(fl_none()),
+            )
+        )
+
+    __comp_sf2.sink_parquet(paths.interim_dir / "__comp_sf2.parquet")
     add_primary_sec(
         paths,
         paths.interim_dir / "__comp_sf2.parquet",
@@ -1907,19 +3837,35 @@ def prepare_crsp_sf(paths: DataPaths, freq):
         Clean and finalize the CRSP security-file panel (monthly or daily) produced by gen_crsp_sf.
         This step adds trading-volume diagnostics, dividend totals, delisting-return adjustments,
         excess returns (over T-bill / RF), and company-level market equity, using the CIZ delist
-        fields (DelReasonType/DelActionType/DelPaymentType/DelStatusType).
+        fields (DelReasonType/DelActionType/DelPaymentType/DelStatusType).  For daily frequency,
+        also computes the Lou, Polk, and Skouras (2019) overnight / intraday decomposition in both
+        USD and local currency.  The intraday leg uses prc_close (dlyclose, the actual closing
+        trade) rather than prc (dlyprc, which may be a bid–ask midpoint):
+
+            ret_intraday       = prc_close / prc_open - 1
+            ret_overnight      = (1 + ret) / (1 + ret_intraday) - 1
+            ret_intraday_local = ret_intraday   # FX cancels; for CRSP, ret_local == ret
+            ret_overnight_local = (1 + ret) / (1 + ret_intraday_local) - 1
+
+        so that (1 + ret_intraday)(1 + ret_overnight) = (1 + ret).  For CRSP (USD),
+        ret_overnight_local equals ret_overnight because ret_local equals ret.
 
     Steps:
         1) Read raw_data_dfs/__crsp_sf_{freq}.parquet; cast key numeric columns; apply NASDAQ volume adjustment.
         2) Compute dollar volume and infer dividend totals from (ret − retx) scaled by lagged price and split factors.
-        3) Join CRSP delists (crsp_{freq}sedelist); impute missing delret = −0.30 for “bad delist” buckets defined by CIZ codes;
-           set ret=0 when ret is missing but delret exists; compound ret with delret.
+        3) Join CRSP delists (crsp_{freq}sedelist); impute missing delret = −0.30 for “bad delist”
+           buckets defined by CIZ codes; set ret=0 when ret is missing but delret exists; compound
+           ret with delret unless MthDelFlg (del_flag) is A/P/V, meaning the delisting return is
+           already in MthRet. Monthly joins on (permno, MMYY); daily on exact (permno, date).
         4) Join risk-free proxies (CRSP T-bill and FF RF) and compute excess return ret_exc; compute company ME by summing ME across permnos within permco-date.
-        5) If monthly, rescale vol and dolvol for unit alignment.
-        6) Drop helper columns, deduplicate by (permno, date), sort, and write crsp_{freq}sf.parquet.
+        5) If daily, compute LPS (2019) overnight/intraday returns (USD and local).
+        6) If monthly, rescale vol and dolvol for unit alignment.
+        7) Drop helper columns and, if daily, CRSP's DlyDelFlg = Y rows; deduplicate by (permno, date),
+           sort, and write crsp_{freq}sf.parquet.
 
     Output:
-        Writes crsp_msf.parquet (freq="m") or crsp_dsf.parquet (freq="d") with cleaned returns and ret_exc.
+        Writes crsp_msf.parquet (freq="m") or crsp_dsf.parquet (freq="d") with cleaned returns,
+        ret_exc, and for daily: ret_intraday, ret_overnight, ret_intraday_local, ret_overnight_local.
     """
     assert freq in ("m", "d")
 
@@ -1930,11 +3876,26 @@ def prepare_crsp_sf(paths: DataPaths, freq):
         .with_columns(
             [
                 col(var).cast(pl.Float64)
-                for var in ["prc", "cfacshr", "ret", "retx", "prc_high", "prc_low"]
+                for var in [
+                    "prc",
+                    "cfacshr",
+                    "ret",
+                    "retx",
+                    "prc_high",
+                    "prc_low",
+                    "prc_open",
+                    "prc_close",
+                ]
             ]
             + [col("vol").cast(pl.Int64)]
         )
-        .with_columns(adj_trd_vol_NASDAQ("date", "vol", "exchcd", 3))
+        .with_columns(
+            adj_trd_vol_NASDAQ(
+                "date",
+                "vol",
+                (pl.col("primaryexch") == "Q") & (pl.col("conditionaltype") == "RW"),
+            )
+        )
         .sort(["permno", "date"])
         .with_columns(
             dolvol=col("prc").abs() * col("vol"),
@@ -1952,22 +3913,72 @@ def prepare_crsp_sf(paths: DataPaths, freq):
         )
     )
 
-    crsp_sedelist_aux_col = (
-        [gen_MMYY_column("delistingdt").alias("merge_aux")]
-        if (freq == "m")
-        else [col("delistingdt").alias("date")]
-    )
-
-    crsp_sedelist = pl.scan_parquet(
-        paths.interim_dir / "raw_data_dfs" / f"crsp_{freq}sedelist.parquet"
-    ).with_columns(crsp_sedelist_aux_col)
-
     crsp_mcti = add_MMYY_column_drop_original(
         pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "crsp_mcti_t30ret.parquet"), "caldt"
     )
     ff_factors_monthly = add_MMYY_column_drop_original(
         pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "ff_factors_monthly.parquet"), "date"
     )
+
+    me_company_exp = (
+        pl.when(pl.count("me").over(["permco", "date"]) != 0)
+        .then(pl.coalesce(["me", 0.0]).sum().over(["permco", "date"]))
+        .otherwise(fl_none())
+    )
+
+    scale = 1 if (freq == "m") else 21
+    ret_exc_exp = col("ret") - pl.coalesce(["t30ret", "rf"]) / scale
+
+    # CIZ flag-conditional delisting-return adjustment (Xia 2026, SSRN 7243220).
+    #
+    # Monthly — MthDelFlg (propagated as del_flag), per CRSP's flag metadata:
+    #   A/P/V — delisting return already included in MthRet → skip compounding
+    #   M     — excluded because the delisting return is missing → compound
+    #           (+ −0.30 imputation for bad-delist buckets)
+    #   G     — excluded because it is more than 10 days from the delisting
+    #           date → compound
+    #   N     — security active this period; delret is null after the join, so
+    #           compounding is a no-op
+    #   null  — no flag; compounded like N
+    #
+    # Daily — DlyDelFlg (propagated as del_flag):
+    #   Y — post-delisting row on deldlydt whose DlyRet is the delisting return.
+    #       It is off the main exchange (exch_main = 0) and is dropped below.
+    #   N — last trading day (delistingdt): sedelist joins here and delret (or
+    #       the −0.30 imputation) is compounded, so the delisting return is
+    #       counted once in world_dsf.
+
+    # --- sedelist join (frequency-specific key) ---
+    if freq == "m":
+        crsp_sedelist = pl.scan_parquet(
+            paths.interim_dir / "raw_data_dfs" / "crsp_msedelist.parquet"
+        ).with_columns(gen_MMYY_column("delistingdt").alias("merge_aux"))
+    else:
+        crsp_sedelist = pl.scan_parquet(
+            paths.interim_dir / "raw_data_dfs" / "crsp_dsedelist.parquet"
+        ).rename({"delistingdt": "date"})
+
+    __crsp_sf = __crsp_sf.join(crsp_sedelist, how="left", on=merge_vars)
+
+    # --- validate del_flag values ---
+    if freq == "m":
+        _KNOWN_DEL_FLAGS = {"A", "P", "M", "G", "N", "V"}
+        _flag_label = "MthDelFlg"
+    else:
+        _KNOWN_DEL_FLAGS = {"Y", "N"}
+        _flag_label = "DlyDelFlg"
+
+    _observed_flags = (
+        __crsp_sf.select(col("del_flag").drop_nulls().unique()).collect().to_series().to_list()
+    )
+    _unexpected = set(_observed_flags) - _KNOWN_DEL_FLAGS
+    if _unexpected:
+        warnings.warn(
+            f"Unexpected {_flag_label} values {sorted(_unexpected)!r} in CRSP stock file; "
+            "these will be compounded with delret (not in exclusion list). "
+            "Review CRSP documentation and update the gate if needed.",
+            stacklevel=2,
+        )
 
     c1 = col("delret").is_null()
 
@@ -2011,57 +4022,87 @@ def prepare_crsp_sf(paths: DataPaths, freq):
     c6 = col("delret").is_not_null()
     c7 = c5 & c6
 
-    me_company_exp = (
-        pl.when(pl.count("me").over(["permco", "date"]) != 0)
-        .then(pl.coalesce(["me", 0.0]).sum().over(["permco", "date"]))
-        .otherwise(fl_none())
+    # Compound unless MthDelFlg says the delisting return is already in MthRet;
+    # a null flag compounds (a no-op when no sedelist row joins).
+    needs_compound = ~col("del_flag").is_in(["A", "P", "V"]).fill_null(False)
+    __crsp_sf = (
+        __crsp_sf
+        # impute missing delret to -0.30 for "bad delist" buckets
+        .with_columns(
+            delret=pl.when(needs_compound & c4).then(pl.lit(-0.3)).otherwise(col("delret"))
+        )
+        # if ret missing but delret exists, set ret=0 so compounding works
+        .with_columns(ret=pl.when(needs_compound & c7).then(pl.lit(0.0)).otherwise(col("ret")))
+        # compound ret with delret unless MthDelFlg is A/P/V
+        .with_columns(
+            ret=pl.when(needs_compound)
+            .then((col("ret") + 1) * (pl.coalesce(["delret", 0.0]) + 1) - 1)
+            .otherwise(col("ret"))
+        )
     )
 
-    scale = 1 if (freq == "m") else 21
-    ret_exc_exp = col("ret") - pl.coalesce(["t30ret", "rf"]) / scale
-
     __crsp_sf = (
-        __crsp_sf.join(crsp_sedelist, how="left", on=merge_vars)
-        # impute missing delret to -0.30 for the “bad delist” buckets
-        .with_columns(delret=pl.when(c4).then(pl.lit(-0.3)).otherwise(col("delret")))
-        # if ret missing but delret exists, set ret=0 so compounding works
-        .with_columns(ret=pl.when(c7).then(pl.lit(0.0)).otherwise(col("ret")))
-        # compound ret with delret
-        .with_columns(ret=((col("ret") + 1) * (pl.coalesce(["delret", 0.0]) + 1) - 1))
+        __crsp_sf
         # rf joins
         .join(crsp_mcti, how="left", on="merge_aux")
         .join(ff_factors_monthly, how="left", on="merge_aux")
         .with_columns(ret_exc=ret_exc_exp, me_company=me_company_exp)
     )
 
+    # LPS (2019) overnight/intraday return decomposition (daily only).
+    # prc_close is the actual closing trade price (dlyclose), distinct from
+    # prc (dlyprc) which may be a bid-ask midpoint.
+    if freq == "d":
+        __crsp_sf = (
+            __crsp_sf.with_columns(
+                ret_intraday=pl.when((col("prc_close") > 0) & (col("prc_open") > 0))
+                .then(col("prc_close") / col("prc_open") - 1)
+                .otherwise(fl_none()),
+            )
+            .with_columns(
+                ret_overnight=pl.when(col("ret_intraday").is_not_null() & col("ret").is_not_null())
+                .then((1 + col("ret")) / (1 + col("ret_intraday")) - 1)
+                .otherwise(fl_none()),
+                ret_intraday_local=col("ret_intraday"),
+            )
+            .with_columns(
+                ret_overnight_local=pl.when(
+                    col("ret_intraday_local").is_not_null() & col("ret").is_not_null()
+                )
+                .then((1 + col("ret")) / (1 + col("ret_intraday_local")) - 1)
+                .otherwise(fl_none()),
+            )
+        )
+
     if freq == "m":
         __crsp_sf = __crsp_sf.with_columns(
             [(col(var) * 100).alias(var) for var in ["vol", "dolvol"]]
         )
 
-    __crsp_sf = (
-        __crsp_sf.drop(
-            [
-                "rf",
-                "t30ret",
-                "merge_aux",
-                "delret",
-                "delistingdt",
-                "delreasontype",
-                "delactiontype",
-                "delpaymenttype",
-                "delstatustype",
-            ]
-        )
-        .unique(["permno", "date"])
-        .sort(["permno", "date"])
-    )
+    drop_cols = [
+        "rf",
+        "t30ret",
+        "merge_aux",
+        "del_flag",
+        "delret",
+        "delreasontype",
+        "delactiontype",
+        "delpaymenttype",
+        "delstatustype",
+    ]
+    if freq == "m":
+        drop_cols.append("delistingdt")
+    else:
+        # delret is already compounded into the last trading day
+        __crsp_sf = __crsp_sf.filter(pl.col("del_flag").ne_missing("Y"))
+
+    __crsp_sf = __crsp_sf.drop(drop_cols).unique(["permno", "date"]).sort(["permno", "date"])
 
     __crsp_sf.collect().write_parquet(paths.interim_dir / f"crsp_{freq}sf.parquet")
 
 
 @measure_time
-def combine_crsp_comp_sf(paths: DataPaths) -> None:
+def combine_crsp_comp_sf(paths: DataPaths, bypass_crsp: bool = False) -> None:
     """
     Description:
         Create unified monthly and daily security datasets by combining CRSP and Compustat,
@@ -2071,10 +4112,19 @@ def combine_crsp_comp_sf(paths: DataPaths) -> None:
         1) Connect to DuckDB (persistent file for out-of-core processing).
         2) Create monthly world table: normalize CRSP/Comp → UNION ALL → LEAD(ret_exc).
         3) Derive obs_main: prefer CRSP when multiple observations per (gvkey, iid, eom).
-        4) Write __msf_world.parquet with deterministic dedup (primary_sec preferred
+        4) In CRSP-bypass mode, recompute me_company for USA main-exchange rows as the
+           (gvkey, date) sum over the USA main-exchange common listings, pre-dedup
+           (production SAS update, restricted to common issues); every other row keeps
+           its incoming me_company.
+        5) Write __msf_world.parquet with deterministic dedup (primary_sec preferred
            on tie via ROW_NUMBER).
-        5) Write world_dsf.parquet: normalize daily → UNION ALL → join obs_main → dedup.
-        6) Clean up DuckDB file.
+        6) Write world_dsf.parquet: normalize daily → UNION ALL → join obs_main → dedup.
+        7) Clean up DuckDB file.
+
+    When ``bypass_crsp`` is True, the CRSP normalization CTEs and the UNION ALL are
+    dropped so the world files are built from Compustat only (every row has
+    source_crsp=0); the CRSP monthly/daily parquet inputs are not read. This
+    mirrors the SAS ``bypass_crsp`` path. See config.BYPASS_CRSP.
 
     Note on the dedup tie-break (ORDER BY source_crsp DESC, primary_sec DESC):
         CRSP rows use raw permno as id (5-digit ints), while Compustat rows construct
@@ -2103,20 +4153,24 @@ def combine_crsp_comp_sf(paths: DataPaths) -> None:
     comp_dsf_path = (paths.interim_dir / "comp_dsf.parquet").as_posix()
     msf_world_out = (paths.interim_dir / "__msf_world.parquet").as_posix()
     world_dsf_out = (paths.interim_dir / "world_dsf.parquet").as_posix()
-    try:
-        # Monthly: normalize CRSP/Comp, UNION ALL, compute ret_exc_lead1m
-        con.execute(f"""
-            CREATE TABLE sf_world_m AS
-            WITH crsp_msf_norm AS (
+
+    # In CRSP-bypass mode the CRSP normalization CTEs are omitted and the world
+    # files are sourced from the Compustat CTE only (no UNION ALL). The CRSP
+    # parquet inputs are never read. See config.BYPASS_CRSP.
+    crsp_msf_norm_cte = (
+        ""
+        if bypass_crsp
+        else f"""crsp_msf_norm AS (
                 SELECT
                     permno AS id, permno, permco, gvkey, iid,
                     'USA' AS excntry,
                     exch_main::INT AS exch_main,
-                    CASE WHEN shrcd IN (10, 11, 12) THEN 1 ELSE 0 END AS common,
+                    common::INT AS common,
                     1 AS primary_sec,
                     bidask::INT AS bidask,
-                    shrcd::DOUBLE AS crsp_shrcd,
-                    exchcd::DOUBLE AS crsp_exchcd,
+                    primaryexch,
+                    conditionaltype,
+                    crsp_nyse::INT AS crsp_nyse,
                     NULL::VARCHAR AS comp_tpci,
                     NULL::BIGINT AS comp_exchg,
                     'USD' AS curcd,
@@ -2139,7 +4193,58 @@ def combine_crsp_comp_sf(paths: DataPaths) -> None:
                     1 AS source_crsp
                 FROM read_parquet('{crsp_msf_path}')
             ),
-            comp_msf_norm AS (
+            """
+    )
+    monthly_union = (
+        "SELECT * FROM comp_msf_norm"
+        if bypass_crsp
+        else """SELECT * FROM crsp_msf_norm
+                UNION ALL
+                SELECT * FROM comp_msf_norm"""
+    )
+    crsp_dsf_norm_cte = (
+        ""
+        if bypass_crsp
+        else f"""crsp_dsf_norm AS (
+                    SELECT
+                        permno AS id,
+                        'USA' AS excntry,
+                        exch_main::INT AS exch_main,
+                        common::INT AS common,
+                        1 AS primary_sec,
+                        bidask::INT AS bidask,
+                        'USD' AS curcd,
+                        1.0 AS fx,
+                        date,
+                        last_day(date) AS eom,
+                        cfacshr AS adjfct,
+                        shrout AS shares,
+                        me, dolvol,
+                        vol AS tvol,
+                        prc, prc_high, prc_low,
+                        NULL::DOUBLE AS prc_open_lcl,
+                        ret AS ret_local,
+                        ret, ret_exc,
+                        ret_intraday, ret_overnight,
+                        ret_intraday_local, ret_overnight_local,
+                        1::BIGINT AS ret_lag_dif,
+                        1 AS source_crsp
+                    FROM read_parquet('{crsp_dsf_path}')
+                ),
+                """
+    )
+    daily_union = (
+        "SELECT * FROM comp_dsf_norm"
+        if bypass_crsp
+        else """SELECT * FROM crsp_dsf_norm
+                    UNION ALL
+                    SELECT * FROM comp_dsf_norm"""
+    )
+    try:
+        # Monthly: normalize CRSP/Comp, UNION ALL, compute ret_exc_lead1m
+        con.execute(f"""
+            CREATE TABLE sf_world_m AS
+            WITH {crsp_msf_norm_cte}comp_msf_norm AS (
                 SELECT
                     CAST(
                         CASE
@@ -2155,8 +4260,9 @@ def combine_crsp_comp_sf(paths: DataPaths) -> None:
                     CASE WHEN tpci = '0' THEN 1 ELSE 0 END AS common,
                     primary_sec::INT AS primary_sec,
                     CASE WHEN prcstd = 4 THEN 1 ELSE 0 END AS bidask,
-                    NULL::DOUBLE AS crsp_shrcd,
-                    NULL::DOUBLE AS crsp_exchcd,
+                    NULL::VARCHAR AS primaryexch,
+                    NULL::VARCHAR AS conditionaltype,
+                    0 AS crsp_nyse,
                     tpci AS comp_tpci,
                     exchg::BIGINT AS comp_exchg,
                     curcdd AS curcd,
@@ -2180,11 +4286,14 @@ def combine_crsp_comp_sf(paths: DataPaths) -> None:
                     WHEN LEAD(ret_lag_dif, 1) OVER (PARTITION BY id ORDER BY eom) != 1
                     THEN NULL
                     ELSE LEAD(ret_exc, 1) OVER (PARTITION BY id ORDER BY eom)
-                END AS ret_exc_lead1m
+                END AS ret_exc_lead1m,
+                CASE
+                    WHEN LEAD(ret_lag_dif, 1) OVER (PARTITION BY id ORDER BY eom) != 1
+                    THEN NULL
+                    ELSE LEAD(ret_local, 1) OVER (PARTITION BY id ORDER BY eom)
+                END AS ret_local_lead1m
             FROM (
-                SELECT * FROM crsp_msf_norm
-                UNION ALL
-                SELECT * FROM comp_msf_norm
+                {monthly_union}
             ) unioned
         """)
 
@@ -2209,21 +4318,42 @@ def combine_crsp_comp_sf(paths: DataPaths) -> None:
             GROUP BY id, eom
         """)
 
+        # In CRSP-bypass mode the production SAS recomputes me_company for USA
+        # main-exchange rows as the (gvkey, date) sum over the company's USA
+        # main-exchange listings, computed on the pre-dedup panel; every other row
+        # keeps its issue me. Only common issues enter the sum, as in the CRSP
+        # permco aggregate it replaces: the SAS also added preferred stock,
+        # warrants and units, most of which carry the company's full common share
+        # count (Occidental's warrants: $38bn on a $60bn company in Aug-2026).
+        # With CRSP present the original SAS has no such update: CRSP rows carry
+        # the permco aggregate, Compustat rows keep me.
+        me_company_expr = (
+            "CASE WHEN a.excntry = 'USA' AND a.exch_main = 1 "
+            "THEN COALESCE(SUM(CASE WHEN a.excntry = 'USA' AND a.exch_main = 1 "
+            "AND a.common = 1 THEN a.me END) OVER (PARTITION BY a.gvkey, a.date), a.me) "
+            "ELSE a.me_company END"
+            if bypass_crsp
+            else "a.me_company"
+        )
+
         # Write monthly output with deterministic dedup (prefer CRSP)
         con.execute(f"""
             COPY (
                 SELECT
                     id, permno, permco, gvkey, iid, excntry, exch_main, common,
-                    primary_sec, bidask, crsp_shrcd, crsp_exchcd, comp_tpci, comp_exchg,
-                    curcd, fx, date, eom, adjfct, shares, me, me_company, prc, prc_local,
+                    primary_sec, bidask, primaryexch, conditionaltype, crsp_nyse, comp_tpci, comp_exchg,
+                    curcd, fx, date, eom, adjfct, shares, me,
+                    _me_company AS me_company, prc, prc_local,
                     prc_high, prc_low, dolvol, tvol, ret, ret_local, ret_exc, ret_lag_dif,
-                    div_tot, div_cash, div_spc, source_crsp, ret_exc_lead1m, obs_main
+                    div_tot, div_cash, div_spc, source_crsp, ret_exc_lead1m,
+                    ret_local_lead1m, obs_main
                 FROM (
                     -- source_crsp DESC is a no-op today (CRSP/Comp ids don't collide);
                     -- primary_sec DESC is the real tie-break: when Compustat rows
                     -- disagree on primary_sec for the same (id, eom), prefer the
                     -- primary one. See combine_crsp_comp_sf docstring for details.
                     SELECT a.*, b.obs_main,
+                        {me_company_expr} AS _me_company,
                         ROW_NUMBER() OVER (
                             PARTITION BY a.id, a.eom
                             ORDER BY a.source_crsp DESC, a.primary_sec DESC
@@ -2242,30 +4372,7 @@ def combine_crsp_comp_sf(paths: DataPaths) -> None:
         # Daily: normalize CRSP/Comp, UNION ALL, join obs_main, dedup, write
         con.execute(f"""
             COPY (
-                WITH crsp_dsf_norm AS (
-                    SELECT
-                        permno AS id,
-                        'USA' AS excntry,
-                        exch_main::INT AS exch_main,
-                        CASE WHEN shrcd IN (10, 11, 12) THEN 1 ELSE 0 END AS common,
-                        1 AS primary_sec,
-                        bidask::INT AS bidask,
-                        'USD' AS curcd,
-                        1.0 AS fx,
-                        date,
-                        last_day(date) AS eom,
-                        cfacshr AS adjfct,
-                        shrout AS shares,
-                        me, dolvol,
-                        vol AS tvol,
-                        prc, prc_high, prc_low,
-                        ret AS ret_local,
-                        ret, ret_exc,
-                        1::BIGINT AS ret_lag_dif,
-                        1 AS source_crsp
-                    FROM read_parquet('{crsp_dsf_path}')
-                ),
-                comp_dsf_norm AS (
+                WITH {crsp_dsf_norm_cte}comp_dsf_norm AS (
                     SELECT
                         CAST(
                             CASE
@@ -2287,16 +4394,16 @@ def combine_crsp_comp_sf(paths: DataPaths) -> None:
                         cshoc AS shares,
                         me, dolvol,
                         cshtrd AS tvol,
-                        prc, prc_high, prc_low,
+                        prc, prc_high, prc_low, prc_open_lcl,
                         ret_local, ret, ret_exc,
+                        ret_intraday, ret_overnight,
+                        ret_intraday_local, ret_overnight_local,
                         ret_lag_dif::BIGINT AS ret_lag_dif,
                         0 AS source_crsp
                     FROM read_parquet('{comp_dsf_path}')
                 ),
                 sf_world_d AS (
-                    SELECT * FROM crsp_dsf_norm
-                    UNION ALL
-                    SELECT * FROM comp_dsf_norm
+                    {daily_union}
                 ),
                 ranked AS (
                     -- See dedup tie-break note in monthly block above.
@@ -2311,7 +4418,9 @@ def combine_crsp_comp_sf(paths: DataPaths) -> None:
                 SELECT
                     id, excntry, exch_main, common, primary_sec, bidask, curcd, fx,
                     date, eom, adjfct, shares, me, dolvol, tvol, prc, prc_high, prc_low,
-                    ret_local, ret, ret_exc, ret_lag_dif, source_crsp, obs_main
+                    prc_open_lcl, ret_local, ret, ret_exc, ret_intraday, ret_overnight,
+                    ret_intraday_local, ret_overnight_local,
+                    ret_lag_dif, source_crsp, obs_main
                 FROM ranked
                 WHERE _rn = 1
                 ORDER BY id, date
@@ -2320,6 +4429,70 @@ def combine_crsp_comp_sf(paths: DataPaths) -> None:
     finally:
         con.close()
         (paths.interim_dir / "aux_combine_sf.ddb").unlink(missing_ok=True)
+
+
+@measure_time
+def compound_overnight_intraday(paths: DataPaths) -> None:
+    """
+    Description:
+        Compound daily overnight/intraday returns (USD and local) to monthly
+        and join onto world_msf.  This implements the monthly aggregation of
+        the LPS (2019) decomposition: ret_X_m = prod(1 + ret_X_d) - 1 for
+        X in {intraday, overnight, intraday_local, overnight_local}.  Also
+        computes one-month-ahead leads (_lead1m) mirroring the ret_exc_lead1m
+        logic.
+
+    Steps:
+        1) Read world_dsf.parquet with ret_intraday, ret_overnight,
+           ret_intraday_local, and ret_overnight_local.
+        2) For each (id, eom) group, compound daily returns to monthly.
+        3) Left-join onto world_msf (__msf_world.parquet).
+        4) Compute lead columns gated by ret_lag_dif == 1.
+        5) Overwrite __msf_world.parquet.
+
+    Output:
+        Overwrites __msf_world.parquet with ret_intraday, ret_overnight,
+        ret_intraday_local, ret_overnight_local, and their _lead1m variants.
+    """
+    msf_path = paths.interim_dir / "__msf_world.parquet"
+
+    oi_cols = [
+        "ret_intraday",
+        "ret_overnight",
+        "ret_intraday_local",
+        "ret_overnight_local",
+    ]
+
+    monthly_oi = (
+        pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
+        .select(["id", "eom"] + oi_cols)
+        .group_by(["id", "eom"])
+        .agg(
+            [
+                pl.when(col(c).is_null().any())
+                .then(fl_none())
+                .otherwise((col(c) + 1).product() - 1)
+                .alias(c)
+                for c in oi_cols
+            ]
+        )
+    )
+
+    msf = (
+        pl.scan_parquet(msf_path)
+        .join(monthly_oi, on=["id", "eom"], how="left")
+        .sort(["id", "eom"])
+        .with_columns(
+            [
+                pl.when(col("ret_lag_dif").shift(-1).over("id") == 1)
+                .then(col(c).shift(-1).over("id"))
+                .otherwise(fl_none())
+                .alias(f"{c}_lead1m")
+                for c in oi_cols
+            ]
+        )
+    )
+    msf.collect().write_parquet(msf_path)
 
 
 @measure_time
@@ -2350,15 +4523,17 @@ def crsp_industry(paths: DataPaths):
     permno0.collect().write_parquet(paths.interim_dir / "crsp_ind.parquet")
 
 
-def comp_hgics(paths: DataPaths, lib):
+def comp_hgics(paths: DataPaths, lib, end_date: date = END_DATE):
     """
     Description:
         Expand Compustat GICS history (national/global) to a daily panel with forward-filled
         terminal dates and write separate outputs.
 
     Steps:
-        1) Load raw file (national/global); replace null gics with -999 sentinel.
-        2) Compute row counts and terminal rows; set open-ended indthru to (max(indfrom) or END_DATE).
+        1) Load raw file (national/global), sorted by (gvkey, indfrom); replace null gics
+           with -999 sentinel.
+        2) Compute row counts and terminal rows (latest indfrom per gvkey); set open-ended
+           indthru to (max(indfrom) or the runtime end date).
         3) Create date ranges [indfrom, indthru]; explode; unique per (gvkey,date).
         4) Write to na_hgics.parquet or g_hgics.parquet.
 
@@ -2377,15 +4552,26 @@ def comp_hgics(paths: DataPaths, lib):
         },
     }
     data = pl.read_parquet(file_paths["raw data"][lib])  # .sort(['gvkey', 'indfrom'])
+    if data.is_empty():
+        pl.DataFrame(schema={"gvkey": pl.String, "date": pl.Date, "gics": pl.Int64}).write_parquet(
+            file_paths["output"][lib]
+        )
+        return
+
     data = data.with_columns(
         gics=pl.when(col("gics").is_null()).then(-999).otherwise(col("gics")),
+    ).sort(["gvkey", "indfrom"])
+    data = data.with_columns(
         n=pl.len().over("gvkey"),
         n_aux=pl.cum_count("gvkey").over("gvkey"),
     )
+    # max() is None when every indfrom is null; fall back to end_date so the
+    # comparison cannot raise on a degenerate input.
+    max_indfrom = data[["indfrom"]].max()[0, 0]
     indthru_date = (
-        pl.lit(data[["indfrom"]].max()[0, 0])
-        if data[["indfrom"]].max()[0, 0] > END_DATE
-        else pl.lit(END_DATE)
+        pl.lit(max_indfrom)
+        if max_indfrom is not None and max_indfrom > end_date
+        else pl.lit(end_date)
     )
     c1 = col("n") == col("n_aux")
     c2 = col("indthru").is_null()
@@ -2399,7 +4585,7 @@ def comp_hgics(paths: DataPaths, lib):
     data.write_parquet(file_paths["output"][lib])
 
 
-def hgics_join(paths: DataPaths):
+def hgics_join(paths: DataPaths, end_date: date = END_DATE):
     """
     Description:
         Merge national and global GICS daily panels, preferring local (national) where available.
@@ -2412,8 +4598,8 @@ def hgics_join(paths: DataPaths):
     Output:
         Parquet comp_hgics.parquet with consolidated GICS per (gvkey,date).
     """
-    comp_hgics(paths, "global")
-    comp_hgics(paths, "national")
+    comp_hgics(paths, "global", end_date=end_date)
+    comp_hgics(paths, "national", end_date=end_date)
     global_data = pl.scan_parquet(paths.interim_dir / "g_hgics.parquet")
     local_data = pl.scan_parquet(paths.interim_dir / "na_hgics.parquet")
     gjoin = local_data.join(global_data, on=["gvkey", "date"], how="full", coalesce=True)
@@ -2422,10 +4608,10 @@ def hgics_join(paths: DataPaths):
         .unique(["gvkey", "date"])
         .sort(["gvkey", "date"])
     )
-    gjoin.collect().write_parquet(paths.interim_dir / "comp_hgics.parquet")
+    gjoin.sink_parquet(paths.interim_dir / "comp_hgics.parquet")
 
 
-def comp_sic_naics(paths: DataPaths):
+def comp_sic_naics(paths: DataPaths, end_date: date = END_DATE):
     """
     Description:
         Combine and reconcile Compustat SIC/NAICS from US and Global datasets into a
@@ -2433,38 +4619,39 @@ def comp_sic_naics(paths: DataPaths):
 
     Steps:
         1) Load NA and GL tables; drop a known problematic row; outer-join on (gvkey,datadate).
-        2) Coalesce ids/dates/codes; order to prefer non-null SIC; select distinct per (gvkey,date).
-        3) Convert to daily spans by joining to next datadate; expand date ranges [datadate,end_date).
+        2) Coalesce ids/dates/codes; order to prefer the lowest non-null SIC, then non-null
+           NAICS on SIC ties; select distinct per (gvkey,date).
+        3) Convert to daily spans by joining to next datadate; expand date ranges [datadate,next).
+           The newest record of each gvkey runs through ``end_date`` (the panel end), like
+           the GICS spans in comp_hgics; a record dated after ``end_date`` keeps its one day.
         4) Handle single-date rows; project to {gvkey,date,sic,naics}; deduplicate, sort.
         5) Write comp_other.parquet.
+
+    Note:
+        Ending the newest record on its own datadate (the SAS ``if FIRST.gvkey then
+        valid_to = date`` under a descending sort, ported here as ``.then(col("datadate"))``)
+        made every month after the last fiscal year-end carry null sic/naics/ff49 for the
+        whole universe, which is why recent months in the research database had to be
+        backfilled by hand.
 
     Output:
         Parquet comp_other.parquet with daily SIC/NAICS per gvkey.
     """
-    con = ibis.duckdb.connect(threads=os.cpu_count())
-    con.create_table(
-        "sic_naics_na",
-        con.read_parquet(paths.interim_dir / "raw_data_dfs" / "sic_naics_na.parquet"),
-    )
-    con.create_table(
-        "sic_naics_gl",
-        con.read_parquet(paths.interim_dir / "raw_data_dfs" / "sic_naics_gl.parquet"),
-    )
-    con.raw_sql("""
-                CREATE TABLE comp2 AS
+    na = (paths.interim_dir / "raw_data_dfs" / "sic_naics_na.parquet").as_posix()
+    gl = (paths.interim_dir / "raw_data_dfs" / "sic_naics_gl.parquet").as_posix()
+    with _duckdb_connect(paths) as con:
+        comp5 = con.sql(f"""
+                WITH comp2 AS (
                 SELECT *
-                FROM sic_naics_na
+                FROM read_parquet('{na}')
                 WHERE NOT (
                     gvkey   = '175650'
                     AND datadate = DATE '2005-12-31'
                     AND naics IS NULL
-                );
+                )
+                ),
 
-                CREATE TABLE comp3 AS
-                SELECT *
-                FROM sic_naics_gl;
-
-                CREATE TABLE comp4 AS
+                comp4 AS (
                 SELECT
                     a.gvkey    AS gvkeya,
                     a.datadate AS datea,
@@ -2475,12 +4662,12 @@ def comp_sic_naics(paths: DataPaths):
                     b.sic      AS sicb,
                     b.naics    AS naicsb
                 FROM comp2 AS a
-                FULL OUTER JOIN comp3 AS b
+                FULL OUTER JOIN read_parquet('{gl}') AS b
                 ON a.gvkey    = b.gvkey
-                AND a.datadate = b.datadate;
+                AND a.datadate = b.datadate
+                ),
 
-                CREATE TABLE comp5 AS
-                WITH t AS (
+                t AS (
                 SELECT
                     LPAD(COALESCE(gvkeya, gvkeyb), 6, '0') AS gvkey,
                     COALESCE(datea, dateb)            AS date,
@@ -2501,111 +4688,85 @@ def comp_sic_naics(paths: DataPaths):
                 ORDER BY
                 t.gvkey,
                 t.date,
-                t.sic
-                ;
-    """)
+                t.sic,
+                t.naics NULLS LAST
+        """).pl()
     comp = (
-        con.table("comp5")
-        .to_polars()
-        .lazy()
+        comp5.lazy()
         .sort(["gvkey", "datadate"])
         .with_columns(end_date=col("datadate").shift(-1).over("gvkey"))
         .with_columns(
             end_date=pl.when(col("end_date").is_null())
-            .then(col("datadate"))
+            .then(pl.max_horizontal(col("datadate"), pl.lit(end_date).dt.offset_by("1d")))
             .otherwise(col("end_date"))
         )
-        .with_columns(date=pl.date_ranges("datadate", "end_date", closed="left"))
-        .explode("date")
+        # A gvkey's last record has end_date == datadate, so its left-closed range is empty;
+        # explode() drops empty lists under Polars 2, so that record gets its date directly.
         .with_columns(
             date=pl.when(col("datadate") == col("end_date"))
-            .then(col("datadate"))
-            .otherwise(col("date"))
+            .then(pl.concat_list("datadate"))
+            .otherwise(pl.date_ranges("datadate", "end_date", closed="left"))
         )
+        .explode("date")
         .select(["gvkey", "date", "sic", "naics"])
         .unique(["gvkey", "date"])
         .sort(["gvkey", "date"])
     )
-    comp.collect().write_parquet(paths.interim_dir / "comp_other.parquet")
-    con.disconnect()
+    comp.sink_parquet(paths.interim_dir / "comp_other.parquet")
 
 
 @measure_time
-def comp_industry(paths: DataPaths):
+def comp_industry(paths: DataPaths, end_date: date = END_DATE):
     """
     Description:
-        Merge daily GICS and SIC/NAICS into a single daily Compustat industry file,
-        filling gaps day-by-day to ensure continuity.
+        Merge daily GICS and SIC/NAICS into a single daily Compustat industry file with a
+        continuous daily date axis; days between observations carry null industry codes.
 
     Steps:
-        1) Run comp_sic_naics() and hgics_join(); load into DuckDB.
+        1) Run comp_sic_naics() and hgics_join(); scan both panels lazily.
         2) Full-outer-join on (gvkey,date); compute aux_date = next date − 1 day to detect gaps.
-        3) Build gap ranges via generate_series and fill from gap_dates; union with continuous rows.
-        4) Select distinct first by (gvkey,date); write comp_ind.parquet.
+        3) Emit interior gap days [date+1, aux_date] with null codes (only the gap-start day
+           carries values, matching the historical SQL gap-fill behaviour).
+        4) Concatenate joined rows with gap rows; sort; sink comp_ind.parquet.
 
     Output:
         Parquet comp_ind.parquet with {gvkey,date,gics,sic,naics} daily.
     """
-    comp_sic_naics(paths)
-    hgics_join(paths)
-    (paths.interim_dir / "aux_comp_ind.ddb").unlink(missing_ok=True)
-    con = ibis.duckdb.connect(str(paths.interim_dir / "aux_comp_ind.ddb"), threads=os.cpu_count())
-    con.create_table("comp_other", con.read_parquet(paths.interim_dir / "comp_other.parquet"))
-    con.create_table("comp_gics", con.read_parquet(paths.interim_dir / "comp_hgics.parquet"))
-    con.raw_sql("""
-                DROP TABLE IF EXISTS join_table;
-                CREATE TABLE join_table AS
-                SELECT          *,
-                                COALESCE( LEAD(date) OVER (PARTITION BY gvkey ORDER BY date) - INTERVAL '1 day', date )::DATE AS aux_date
-                FROM            comp_gics
-                FULL OUTER JOIN comp_other
-                USING           (gvkey, date);
-
-                DROP TABLE IF EXISTS gap_dates;
-                CREATE TABLE gap_dates AS
-                SELECT *
-                FROM join_table
-                WHERE date <> aux_date;
-
-                DROP TABLE IF EXISTS gaps;
-                CREATE TABLE gaps AS
-                WITH full_span AS (
-                SELECT
-                    j.gvkey, gs.gap_date::DATE AS date,
-                    FROM gap_dates as j
-                    CROSS JOIN LATERAL
-                    generate_series(j.date, j.aux_date, INTERVAL '1 day') AS gs(gap_date)
-                    ORDER BY gvkey, date
-                )
-                SELECT
-                fs.gvkey, fs.date, gd.gics, gd.sic, gd.naics
-                FROM full_span fs
-                LEFT JOIN gap_dates gd
-                ON gd.gvkey = fs.gvkey
-                AND gd.date  = fs.date
-                ORDER BY fs.gvkey, fs.date;
-
-                DROP TABLE IF EXISTS continuous;
-                CREATE TABLE continuous AS
-                SELECT *
-                FROM join_table
-                WHERE date = aux_date;
-
-                DROP TABLE IF EXISTS merged_data;
-                CREATE TABLE merged_data AS
-                SELECT gvkey, date, gics, sic, naics FROM continuous
-                UNION
-                SELECT gvkey, date, gics, sic, naics FROM gaps;
-
-                DROP TABLE IF EXISTS comp_industry;
-                CREATE TABLE comp_industry AS
-                SELECT DISTINCT ON (gvkey, date)
-                    *
-                FROM merged_data
-                ORDER BY (gvkey, date);
-    """)
-    con.table("comp_industry").to_parquet(paths.interim_dir / "comp_ind.parquet")
-    con.disconnect()
+    comp_sic_naics(paths, end_date=end_date)
+    hgics_join(paths, end_date=end_date)
+    comp_gics = pl.scan_parquet(paths.interim_dir / "comp_hgics.parquet")
+    comp_other = pl.scan_parquet(paths.interim_dir / "comp_other.parquet")
+    joined = (
+        comp_gics.join(comp_other, on=["gvkey", "date"], how="full", coalesce=True)
+        # Null dates (from GICS records with null indfrom) were silently dropped by the
+        # historical SQL: both `WHERE date <> aux_date` and `WHERE date = aux_date`
+        # evaluate to NULL for them, excluding the rows from every output branch.
+        .filter(pl.col("date").is_not_null())
+        .sort(["gvkey", "date"])
+        .with_columns(
+            aux_date=pl.coalesce(
+                pl.col("date").shift(-1).over("gvkey") - pl.duration(days=1),
+                pl.col("date"),
+            )
+        )
+    )
+    schema = joined.collect_schema()
+    # Interior days of each gap get null industry codes: the historical SQL left-joined
+    # gap_dates on the exact date, so only the gap-start day (already present in the
+    # joined panel) carried values.
+    gap_rows = (
+        joined.filter(pl.col("date") != pl.col("aux_date"))
+        .select(
+            "gvkey",
+            pl.date_ranges(pl.col("date") + pl.duration(days=1), "aux_date").alias("date"),
+            *[pl.lit(None, dtype=schema[c]).alias(c) for c in ["gics", "sic", "naics"]],
+        )
+        .explode("date")
+    )
+    out = pl.concat([joined.select(["gvkey", "date", "gics", "sic", "naics"]), gap_rows]).sort(
+        ["gvkey", "date"]
+    )
+    out.sink_parquet(paths.interim_dir / "comp_ind.parquet")
 
 
 def _parse_siccodes_file(filename: str, label: str) -> pl.DataFrame:
@@ -2677,7 +4838,7 @@ def ff_ind_class(paths: DataPaths, data_path: str) -> None:
 
 
 @measure_time
-def nyse_size_cutoffs(paths: DataPaths, data_path):
+def nyse_size_cutoffs(paths: DataPaths, data_path, bypass_crsp: bool = False):
     """
     Description:
         Compute NYSE market equity cutoffs (1%,20%,50%,80%) by month.
@@ -2688,10 +4849,16 @@ def nyse_size_cutoffs(paths: DataPaths, data_path):
         3) Apply QUANTILE_DISC for cutoffs.
         4) Collect and save.
 
+    NYSE membership is identified via the CRSP exchange code (``crsp_exchcd = 1``).
+    When ``bypass_crsp`` is True there is no CRSP data, so NYSE is identified via
+    the Compustat exchange code (``comp_exchg = 11``), mirroring the SAS bypass
+    path. See config.BYPASS_CRSP.
+
     Output:
         'nyse_cutoffs.parquet' with [eom, n, nyse_p1, nyse_p20, nyse_p50, nyse_p80].
     """
-    nyse_sf = pl.scan_parquet(data_path).sql("""
+    nyse_filter = "comp_exchg = 11" if bypass_crsp else "crsp_nyse = 1"
+    nyse_sf = pl.scan_parquet(data_path).sql(f"""
             SELECT
                 eom,
                 COUNT(*)                    AS n,
@@ -2700,7 +4867,7 @@ def nyse_size_cutoffs(paths: DataPaths, data_path):
                 QUANTILE_DISC(me, 0.50)     AS nyse_p50,
                 QUANTILE_DISC(me, 0.80)     AS nyse_p80
             FROM self
-            WHERE  crsp_exchcd = 1
+            WHERE  {nyse_filter}
                 AND obs_main   = 1
                 AND exch_main  = 1
                 AND primary_sec= 1
@@ -2830,10 +4997,10 @@ def add_ret_exc_wins(
         1) Validate lower/upper and map them to precomputed cutoff column names.
         2) Read world_{freq}sf.parquet; drop ret_exc_wins if already present (idempotency).
         3) Left-join precomputed cutoffs from return_cutoffs{,_daily}.parquet on eom (monthly)
-           or year/month (daily).
+           or year/month (daily), keeping the file's row order.
         4) Build ret_exc_wins via pl.when: clip Compustat rows to [lower_col, upper_col],
            leave CRSP rows and nulls unchanged.
-        5) Collect and overwrite the file.
+        5) Sink to a temporary file, then replace the original with it.
 
     Output:
         Overwrites 'world_{freq}sf.parquet' with ret_exc_wins added.
@@ -2883,7 +5050,7 @@ def add_ret_exc_wins(
         drop_cols += ["year", "month"]
 
     result = (
-        data.join(cutoffs, on=group_vars, how="left")
+        data.join(cutoffs, on=group_vars, how="left", maintain_order="left")
         .with_columns(
             ret_exc_wins=pl.when((pl.col("source_crsp") == 0) & pl.col("ret_exc").is_not_null())
             .then(pl.col("ret_exc").clip(pl.col(lower_col), pl.col(upper_col)))
@@ -2891,7 +5058,9 @@ def add_ret_exc_wins(
         )
         .drop(drop_cols)
     )
-    result.collect(streaming=(freq == "d")).write_parquet(data_path)
+    tmp_path = data_path.with_name(f"{data_path.stem}_tmp.parquet")
+    result.sink_parquet(tmp_path)
+    tmp_path.replace(data_path)
 
 
 def load_mkt_returns_params(freq):
@@ -3111,15 +5280,39 @@ def market_returns(paths: DataPaths, data_path, freq, wins_comp, wins_data_path,
     )
 
 
-def quarterize(df, var_list):
+def prefer_global(
+    global_rows: pl.LazyFrame, na_rows: pl.LazyFrame, keys: list[str]
+) -> pl.LazyFrame:
+    """
+    Description:
+        Stack Compustat Global and North America rows, keeping the Global row where both
+        report the same key.
+
+    Steps:
+        1) Drop NA rows whose key also appears in the Global rows (null key values match).
+        2) Stack the Global rows and the remaining NA rows.
+
+    Output:
+        LazyFrame of all Global rows plus the NA rows for keys that Global does not report.
+        Duplicates within one source are kept.
+    """
+    na_only = na_rows.join(global_rows, on=keys, how="anti", nulls_equal=True)
+    return pl.concat([global_rows, na_only], how="diagonal_relaxed")
+
+
+def quarterize(df: pl.LazyFrame, var_list: list[str]) -> pl.LazyFrame:
     """
     Description:
         Convert quarterly Compustat levels to quarter-over-quarter flows with guardrails.
 
     Steps:
-        1) Per [gvkey,fyr,fyearq], add running count and diffs var_q = Δ(var).
-        2) Build deletion mask for first obs or quarter breaks; null-out invalid diffs.
-        3) Return unique, sorted quarterly panel with *_q flows.
+        1) Drop rows without a fiscal quarter (fqtr missing). Compustat keeps these from a firm's old
+           fiscal calendar after it changes its fiscal year-end.
+        2) Keep one row per [gvkey,fyr,fyearq,fqtr]: the earliest datadate.
+        3) Per [gvkey,fyr,fyearq], add running count and diffs var_q = Δ(var).
+        4) Build deletion mask for first obs, quarter breaks, or package changes;
+           null-out invalid diffs. Q1 uses its own year-to-date value.
+        5) Return unique, sorted quarterly panel with *_q flows.
 
     Output:
         Quarterly panel with flow variables var_q for each input in var_list.
@@ -3129,6 +5322,10 @@ def quarterize(df, var_list):
     ]
     c1 = (col("fqtr") != 1).fill_null(pl.lit(True).cast(pl.Boolean))
     c2 = (col("fqtr").diff() != 1).fill_null(pl.lit(True).cast(pl.Boolean))
+    if "source" in df.collect_schema().names():
+        # A difference between Global and NA year-to-date values is not a
+        # quarterly flow, even if later TTM rows all carry the same source.
+        c2 = c2 | (col("source") != col("source").shift(1)).fill_null(True)
     list_aux2 = [
         pl.when(col("count_aux") == 1).then(col(var)).otherwise(col(var + "_q")).alias(var + "_q")
         for var in var_list
@@ -3138,8 +5335,9 @@ def quarterize(df, var_list):
         for var in var_list
     ]
     df = (
-        df.unique(["gvkey", "fyr", "fyearq", "fqtr"])
-        .sort(["gvkey", "fyr", "fyearq", "fqtr"])
+        df.filter(col("fqtr").is_not_null())
+        .sort(["gvkey", "fyr", "fyearq", "fqtr", "datadate"])
+        .unique(["gvkey", "fyr", "fyearq", "fqtr"], keep="first", maintain_order=True)
         .with_columns(list_aux1)
         .sort(["gvkey", "fyr", "fyearq", "fqtr"])
         .with_columns(list_aux2)
@@ -3149,6 +5347,41 @@ def quarterize(df, var_list):
         .sort(["gvkey", "fyr", "fyearq", "fqtr"])
     )
     return df
+
+
+def one_row_per_date(df: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        Keep one quarterly row per (gvkey, datadate). Two rows share a date when a firm changes its
+        fiscal year-end and both its old and new fiscal calendars report the same quarter. The row of
+        the established calendar, whose current run of reports started first, is kept: it is the
+        series the firm was reporting on, which usually carries the four-quarter sums, and the choice
+        uses only dates up to the one being decided.
+
+    Steps:
+        1) Per (gvkey, fyr), split the dates into runs that break at a gap of more than
+           CALENDAR_RUN_MAX_GAP_DAYS, so semiannual reporting or one missing quarter (181-184 days)
+           doesn't end a run, and find where each row's run started.
+        2) Per (gvkey, datadate), keep the row whose run started first, then the highest fyr, then the
+           Global row, then the last raw row (n).
+
+    Output:
+        LazyFrame unique on (gvkey, datadate).
+    """
+    new_run = (pl.col("datadate").diff().dt.total_days() > CALENDAR_RUN_MAX_GAP_DAYS).fill_null(
+        True
+    )
+    return (
+        df.sort(["gvkey", "fyr", "datadate"])
+        .with_columns(run=new_run.cum_sum().over("gvkey", "fyr"))
+        .with_columns(run_start=pl.col("datadate").min().over("gvkey", "fyr", "run"))
+        .sort(
+            ["gvkey", "datadate", "run_start", "fyr", pl.col("source") == "GLOBAL", "n"],
+            descending=[False, False, True, False, False, False],
+        )
+        .unique(["gvkey", "datadate"], keep="last")
+        .drop("run", "run_start")
+    )
 
 
 def ttm(var):
@@ -3165,61 +5398,53 @@ def ttm(var):
     return col(var) + col(var).shift(1) + col(var).shift(2) + col(var).shift(3)
 
 
-def cumulate_4q(df, var_list):
+def cumulate_4q(df: pl.LazyFrame, var_list: list[str]) -> pl.LazyFrame:
     """
     Description:
         Create 4-quarter cumulative (TTM) level variables and enforce continuity checks.
+        Assumes df is unique on (gvkey, fyr, fyearq, fqtr) and sorted by those columns, so the
+        three rows before a row are the firm's preceding fiscal quarters whenever they exist.
 
     Steps:
-        1) For each *_q in var_list, create year-level name by stripping trailing 'q'.
-        2) Compute TTM via ttm(*_q) and continuity flags (same gvkey/fyr/currency & ttm(fqtr)==10).
-        3) Keep TTM only when continuity holds; backfill at fqtr==4 if missing.
-        4) Drop helpers and *_q inputs.
+        1) For each *q in var_list, name the TTM variable by stripping the trailing 'q'.
+        2) Keep ttm(*q) only if the four rows share gvkey/fyr/currency and Compustat package
+           (`source`, at lags 1-3), their fqtr values sum to 10, and they are consecutive fiscal
+           quarters (4*fyearq + fqtr rises by 3 over the three rows). The rise of 3 implies the
+           fqtr sum, which is kept to match SAS.
+        3) Otherwise null, except at fqtr == 4, which takes the year-to-date value (*y).
+        4) Drop the *q and *y inputs.
 
     Output:
         Frame with validated 4Q cumulative variables for each input (e.g., sales, oibdp).
     """
-    var_yrl_name_list = [var[:-1] for var in var_list]
-    df = (
-        df.with_columns(
-            [
-                ttm(var_yrl).alias(var_yrl_name)
-                for var_yrl, var_yrl_name in zip(var_list, var_yrl_name_list, strict=True)
-            ]
-            + [
-                (
-                    (col("gvkey") == col("gvkey").shift(3))
-                    & (col("fyr") == col("fyr").shift(3))
-                    & (col("curcdq") == col("curcdq").shift(3))
-                    & (ttm("fqtr") == 10)
-                ).alias("not_null_flag")
-            ]
-        )
-        .with_columns(
-            [
-                pl.when(col("not_null_flag"))
-                .then(col(var_yrl_name))
-                .otherwise(fl_none())
-                .alias(var_yrl_name)
-                for var_yrl_name in var_yrl_name_list
-            ]
-        )
-        .with_columns(
-            [
-                pl.when(col(var_yrl_name).is_null() & (col("fqtr") == 4))
-                .then(col(f"{var_yrl_name}y"))
-                .otherwise(col(var_yrl_name))
-                .alias(var_yrl_name)
-                for var_yrl_name in var_yrl_name_list
-            ]
-        )
-        .drop(
-            ["not_null_flag"]
-            + var_list
-            + [f"{var_yrl_name}y" for var_yrl_name in var_yrl_name_list]
-        )
+    # A window mixing the Global and NA packages is not a trailing year: Global
+    # halves semi-annual flows across quarters, NA does not. All three lags are
+    # needed -- checking lag 3 alone would pass an alternating G/NA/G/NA window.
+    same_source = (
+        (pl.col("source") == pl.col("source").shift(1))
+        & (pl.col("source") == pl.col("source").shift(2))
+        & (pl.col("source") == pl.col("source").shift(3))
+        if "source" in df.collect_schema().names()
+        else pl.lit(True)
     )
-    return df
+    qidx = 4 * pl.col("fyearq") + pl.col("fqtr")
+    consecutive = (
+        (pl.col("gvkey") == pl.col("gvkey").shift(3))
+        & (pl.col("fyr") == pl.col("fyr").shift(3))
+        & (pl.col("curcdq") == pl.col("curcdq").shift(3))
+        & same_source
+        & (ttm("fqtr") == 10)
+        & (qidx - qidx.shift(3) == 3)
+    )
+    return df.with_columns(
+        [
+            pl.coalesce(
+                pl.when(consecutive).then(ttm(var)),
+                pl.when(pl.col("fqtr") == 4).then(pl.col(f"{var[:-1]}y")),
+            ).alias(var[:-1])
+            for var in var_list
+        ]
+    ).drop(var_list + [f"{var[:-1]}y" for var in var_list])
 
 
 def load_raw_fund_table_and_filter(filename, start_date, source_str, mode):
@@ -3238,6 +5463,7 @@ def load_raw_fund_table_and_filter(filename, start_date, source_str, mode):
     c1 = (col("indfmt").is_in(["INDL", "FS"])) if mode == 1 else (col("indfmt") == "INDL")
     datafmt_val = "HIST_STD" if mode == 1 else "STD"
     popsrc_val = "I" if mode == 1 else "D"
+    accounting_start = pl.datetime(1949, 12, 31) if start_date is None else pl.lit(start_date)
     df = (
         pl.scan_parquet(filename)
         .with_row_index("n")
@@ -3246,48 +5472,75 @@ def load_raw_fund_table_and_filter(filename, start_date, source_str, mode):
             & (col("datafmt") == datafmt_val)
             & (col("popsrc") == popsrc_val)
             & (col("consol") == "C")
-            & (col("datadate") >= start_date)
+            & (col("datadate") >= accounting_start)
         )
         .with_columns(source=pl.lit(source_str))
     )
     return df
 
 
-def apply_indfmt_filter(df):
+def apply_indfmt_filter(df: pl.LazyFrame, keys: list[str]) -> pl.LazyFrame:
     """
     Description:
-        Resolve dual-format rows per (gvkey, datadate), preferring INDL when both exist.
+        Keep one report format per key: the INDL rows if the key has any, else all its rows (FS).
+        Quarterly data are keyed by (gvkey, datadate, fyr), so the format is chosen within each
+        fiscal calendar and only one_row_per_date picks between calendars. The annual frame has
+        no fyr column and is keyed by (gvkey, datadate).
 
     Steps:
-        1) Count rows over [gvkey, datadate].
-        2) Keep singletons or pairs where indfmt == 'INDL'.
-        3) Drop helper columns.
+        1) Keep rows with indfmt == 'INDL', and every row of a key without an INDL row.
+        2) Drop indfmt.
 
     Output:
-        Frame with one format per (gvkey, datadate).
+        Frame with one format per key.
     """
-    df = (
-        df.with_columns(count_indfmt=pl.len().over(["gvkey", "datadate"]))
-        .filter(
-            (col("count_indfmt") == 1) | ((col("count_indfmt") == 2) & (col("indfmt") == "INDL"))
-        )
-        .drop(["indfmt", "count_indfmt"])
+    is_indl = pl.col("indfmt") == "INDL"
+    return df.filter(is_indl | ~is_indl.any().over(keys)).drop("indfmt")
+
+
+def add_csho_gr1(df: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        Add csho_gr1, the one-year growth in split-adjusted shares outstanding (csho_adj), within
+        one source's annual reports. NA and Global count shares in different units for some
+        firms (ADR units vs home-market shares), so the growth is taken before prefer_global
+        combines the two sources. Assumes one report per (gvkey, datadate) in df: the read
+        filters fix the rest of Compustat's key, and Global keeps one format per date.
+
+    Steps:
+        1) Sort by [gvkey, datadate]; the previous report is used only if its fyear is exactly
+           one lower.
+        2) csho_gr1 = csho_adj / previous csho_adj - 1 when both are positive.
+        3) Drop the inputs csho_adj and fyear.
+
+    Output:
+        df with csho_gr1 in place of csho_adj and fyear.
+    """
+    consecutive = pl.col("fyear").diff().over("gvkey") == 1
+    return (
+        df.sort(["gvkey", "datadate"])
+        .with_columns(csho_lag=pl.when(consecutive).then(pl.col("csho_adj").shift(1).over("gvkey")))
+        .with_columns(csho_gr1=safe_div("csho_adj", "csho_lag", "csho_gr1", 8) - 1)
+        .drop(["csho_adj", "fyear", "csho_lag"])
     )
-    return df
 
 
 def add_fx_and_convert_vars(df, fx_df, vars, freq):
     """
     Description:
         Join FX rates and convert selected variables to USD; normalize currency code.
+        Rows without an FX rate on their datadate (null currency code, or a currency with no
+        rate on that date) are dropped: kept, they would have null USD values and replace
+        the firm's previous valid report.
 
     Steps:
         1) Pick currency column by freq: annual→curcd, quarterly→curcdq.
-        2) Left-join FX on [datadate, currency]; keep original cols + 'fx'.
+        2) Inner-join FX on [datadate, currency], keeping row order; keep original cols + 'fx'.
         3) Multiply listed vars by fx; set currency column to 'USD'; drop fx.
 
     Output:
-        Frame with specified vars converted to USD and currency code set to USD.
+        Frame with the rows that have an FX rate, specified vars converted to USD and
+        currency code set to USD.
     """
     if freq == "annual":
         fx_var = "curcd"
@@ -3298,7 +5551,8 @@ def add_fx_and_convert_vars(df, fx_df, vars, freq):
             fx_df,
             left_on=["datadate", fx_var],
             right_on=["datadate", "curcdd"],
-            how="left",
+            how="inner",
+            maintain_order="left",
         )
         .select(df.collect_schema().names() + ["fx"])
         .with_columns(
@@ -3349,11 +5603,13 @@ def standardized_accounting_data(
 
     Steps:
         1) Inspect FUNDQ schemas; define target income/CF/BS/other vars; collect quarterly suffix vars (…q/…y).
-        2) Load & filter raw GLOBAL and/or NA (annual/quarterly) via helper; add computed fields (e.g., ni, niq, ppegtq); drop vars as needed; apply INDFMT resolver.
-        3) If world: concat NA+GLOBAL and break ties per key by preferring NA.
+        2) Load & filter raw GLOBAL and/or NA (annual/quarterly) via helper; add computed fields (e.g., ni, niq, ppegtq); drop vars as needed; apply INDFMT resolver;
+           add annual csho_gr1 (add_csho_gr1), which needs the same source's previous report.
+        3) If world: concat NA+GLOBAL; where both report the same firm-period (annual: gvkey, datadate;
+           quarterly: gvkey, fyr, fyearq, fqtr), keep the GLOBAL row.
         4) If convert_to_usd: join FX and convert listed vars (annual & quarterly).
         5) Load ME and join to annual/quarterly panels.
-        6) Quarterly: quarterize …y → …y_q, coalesce to …q; create ni_qtr/sale_qtr/ocf_qtr; cumulate 4Q flows with continuity checks; normalize currency codes; de-dupe, prefer later/NA rows.
+        6) Quarterly: drop rows without fqtr and quarterize …y → …y_q, coalesce to …q; create ni_qtr/sale_qtr/ocf_qtr; cumulate 4Q flows with continuity checks; normalize currency codes; de-dupe to one row per (gvkey, datadate), keeping the established fiscal calendar. Add the annual-only items (e.g., emp, csho_gr1) as nulls.
         7) Annual: add empty quarterly helpers; join ME; sort.
         8) Optionally add helper variables.
         9) Unique by (gvkey, datadate), drop row index, sort, and write 'acc_std_ann.parquet' and 'acc_std_qtr.parquet'.
@@ -3455,14 +5711,16 @@ def standardized_accounting_data(
     avars = avars_inc + avars_cf + avars_bs
     # finding which variables of interest are available in the quarterly data
     combined_columns = g_fundq_cols + fundq_cols
-    qvars_q = list(
+    # Sorted: a set's iteration order changes between Python processes, and with it the column
+    # order of acc_std_qtr.
+    qvars_q = sorted(
         {
             aux_var
             for aux_var in combined_columns
             if aux_var[:-1].lower() in avars and aux_var.endswith("q")
         }
     )  # different from above to get only unique values
-    qvars_y = list(
+    qvars_y = sorted(
         {
             aux_var
             for aux_var in combined_columns
@@ -3479,14 +5737,16 @@ def standardized_accounting_data(
         )
         __gfunda = (
             g_funda.with_columns(
-                ni=(col("ib") + pl.coalesce("xi", 0) + pl.coalesce("do", 0)).cast(pl.Float64)
+                ni=(col("ib") + pl.coalesce("xi", 0) + pl.coalesce("do", 0)).cast(pl.Float64),
+                csho_adj=(pl.col("cshoi") * pl.col("ajexi")).cast(pl.Float64),
             )
             .select(
-                ["gvkey", "datadate", "n", "indfmt", "curcd", "source", "ni"]
+                ["gvkey", "datadate", "n", "indfmt", "curcd", "source", "ni", "fyear", "csho_adj"]
                 + [fl_none().alias(i) for i in ["gp", "pstkrv", "pstkl", "itcb", "xad", "txbcof"]]
                 + query_vars
             )
-            .pipe(apply_indfmt_filter)
+            .pipe(apply_indfmt_filter, ["gvkey", "datadate"])
+            .pipe(add_csho_gr1)
         )
         # Quarterly global data:
         vars_not_in_query = [
@@ -3543,7 +5803,7 @@ def standardized_accounting_data(
                 ]
                 + query_vars
             )
-            .pipe(apply_indfmt_filter)
+            .pipe(apply_indfmt_filter, ["gvkey", "datadate", "fyr"])
         )
     if coverage in ["na", "world"]:
         # Annual north american data:
@@ -3552,10 +5812,14 @@ def standardized_accounting_data(
         funda = load_raw_fund_table_and_filter(
             paths.raw_tables_dir / "comp_funda.parquet", start_date, "NA", 2
         )
-        __funda = funda.select(
-            ["gvkey", "datadate", "n", "curcd", "source"]
-            + [fl_none().alias(i) for i in ["wcapt", "ltdch", "purtshr"]]
-            + query_vars
+        __funda = (
+            funda.with_columns(csho_adj=(pl.col("csho") * pl.col("ajex")).cast(pl.Float64))
+            .select(
+                ["gvkey", "datadate", "n", "curcd", "source", "fyear", "csho_adj"]
+                + [fl_none().alias(i) for i in ["wcapt", "ltdch", "purtshr"]]
+                + query_vars
+            )
+            .pipe(add_csho_gr1)
         )
         # Quarterly north american data:
         vars_not_in_query = [
@@ -3580,23 +5844,16 @@ def standardized_accounting_data(
             + query_vars
         )
     if coverage == "world":
-        __wfunda = pl.concat([__gfunda, __funda], how="diagonal_relaxed").filter(
-            (pl.len().over(["gvkey", "datadate"]) == 1)
-            | ((pl.len().over(["gvkey", "datadate"]) == 2) & (col("source") == "GLOBAL"))
-        )
-        __wfundq = pl.concat([__gfundq, __fundq], how="diagonal_relaxed").filter(
-            (pl.len().over(["gvkey", "fyr", "fyearq", "fqtr"]) == 1)
-            | (
-                (pl.len().over(["gvkey", "fyr", "fyearq", "fqtr"]) == 2)
-                & (col("source") == "GLOBAL")
-            )
-        )
+        __wfunda = prefer_global(__gfunda, __funda, ["gvkey", "datadate"])
+        __wfundq = prefer_global(__gfundq, __fundq, ["gvkey", "fyr", "fyearq", "fqtr"])
     else:
         pass
     if coverage == "na":
         aname, qname = __funda, __fundq
     elif coverage == "global":
-        aname, qname = __gfunda, __gfundq
+        # G_FUNDQ has no doq or doy; in world coverage, the NA rows bring them in prefer_global.
+        aname = __gfunda
+        qname = __gfundq.with_columns(fl_none().alias("doq"), fl_none().alias("doy"))
     else:
         aname, qname = __wfunda, __wfundq
 
@@ -3639,7 +5896,7 @@ def standardized_accounting_data(
         "prstkcq",
         "sstkq",
         "purtshrq",
-        "dsq",
+        "dltisq",
         "dltrq",
         "ltdchq",
         "dlcchq",
@@ -3708,8 +5965,6 @@ def standardized_accounting_data(
             ocf_qtr=pl.coalesce(
                 ["oancfq", (col("ibq") + col("dpq") - pl.coalesce([col("wcaptq"), 0]))]
             ),
-            dsy=fl_none(),
-            dsq=fl_none(),
         )
         .sort(["gvkey", "fyr", "fyearq", "fqtr", "n"])
         .pipe(cumulate_4q, var_list=yrl_vars)
@@ -3719,9 +5974,7 @@ def standardized_accounting_data(
                 **{"curcdq": "curcd"},
             }
         )
-        .unique(["gvkey", "datadate", "fyr"])
-        .sort(["gvkey", "datadate", "fyr"])
-        .unique(["gvkey", "datadate"], keep="last")
+        .pipe(one_row_per_date)
         .drop(["fyr", "fyearq", "fqtr"])
         .join(
             __me_data,
@@ -3734,7 +5987,6 @@ def standardized_accounting_data(
                 fl_none().alias(i)
                 for i in [
                     "gp",
-                    "dltis",
                     "do",
                     "dvc",
                     "ebit",
@@ -3745,6 +5997,7 @@ def standardized_accounting_data(
                     "xad",
                     "xlr",
                     "emp",
+                    "csho_gr1",
                 ]
             ]
         )
@@ -3773,6 +6026,8 @@ def standardized_accounting_data(
         __compq = add_helper_vars(paths, __compq)
         __compa = add_helper_vars(paths, __compa)
 
+    # Annual data have no same-source (gvkey, datadate) duplicates; prefer_global would keep them
+    # and this unique would pick one arbitrarily.
     __compa.unique(["gvkey", "datadate"]).drop("n").sort(
         ["gvkey", "datadate"]
     ).collect().write_parquet(paths.interim_dir / "acc_std_ann.parquet")
@@ -3856,7 +6111,8 @@ def add_helper_vars(paths: DataPaths, data):
         Generate monthly-complete accounting panels per (gvkey,curcd), join originals, and compute a rich set of helper *_x variables.
 
     Steps:
-        1) Create a temp DuckDB; load data; build monthly grid from min/max datadate; left-join raw rows; deduplicate per date.
+        1) Register data with DuckDB; build monthly grid from min/max datadate; left-join raw rows;
+           deduplicate per date, keeping Global over NA, then the lowest row index n.
         2) Bring grid to Polars; sanitize key vars; construct building blocks (sale_x, debt_x, pstk_x, opex_x, etc.).
         3) Derive financial aggregates (seq_x, nwc_x, be_x/bev_x, ebitda_x/ebit_x/op_x/ope_x, oa_x/ol_x/noa_x, etc.).
         4) Compute flows/changes (cowc_x, nncoa_x, oacc_x, tacc_x, netis_x, dbnetis_x) with 12-month diffs where available; guard with early-count rules.
@@ -3865,13 +6121,10 @@ def add_helper_vars(paths: DataPaths, data):
     Output:
         LazyFrame with monthly-complete panel and standardized helper variables (…_x) for downstream ratios/factors.
     """
-    (paths.interim_dir / "aux_add_helpers.ddb").unlink(missing_ok=True)
-    con = ibis.duckdb.connect(
-        str(paths.interim_dir / "aux_add_helpers.ddb"), threads=os.cpu_count()
-    )
-    con.create_table("data", data.rename({"at": "at_var"}).collect(), overwrite=True)
-    con.raw_sql("""
-        CREATE OR REPLACE TABLE comp_dates1 AS
+    with _duckdb_connect(paths) as con:
+        con.register("data", data.rename({"at": "at_var"}).collect())
+        helpers2 = con.sql("""
+        WITH comp_dates1 AS (
         SELECT
             gvkey,
             curcd,
@@ -3879,9 +6132,9 @@ def add_helper_vars(paths: DataPaths, data):
             MAX(datadate) AS end_date
         FROM data
         GROUP BY gvkey, curcd
-        ;
+        ),
 
-        CREATE OR REPLACE TABLE comp_dates2 AS
+        comp_dates2 AS (
         SELECT
         c.gvkey,
         c.curcd,
@@ -3896,38 +6149,30 @@ def add_helper_vars(paths: DataPaths, data):
             date_trunc('month', c.end_date),
             INTERVAL '1 month'
         ) AS gs(month_start)
-        ORDER BY c.gvkey, c.curcd, datadate
-        ;
+        ),
 
-        CREATE OR REPLACE TABLE helpers1_base AS
+        helpers1_base AS (
         SELECT
         a.gvkey,
         a.curcd,
         a.datadate,
-        b.*,
+        b.* EXCLUDE (gvkey, curcd, datadate),
         (b.gvkey IS NOT NULL)::INTEGER AS data_available
         FROM comp_dates2 AS a
         LEFT JOIN data AS b
         USING (gvkey, curcd, datadate)
-        ;
+        ),
 
-        CREATE OR REPLACE TABLE helpers1 AS
+        helpers1 AS (
         SELECT
         *
-        FROM (
-        SELECT
-            *,
-            ROW_NUMBER() OVER (
-            PARTITION BY gvkey, curcd, datadate
-            ORDER   BY datadate
-            ) AS rn
         FROM helpers1_base
-        ) t
-        WHERE rn = 1
-        ORDER BY gvkey, curcd, datadate
-        ;
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY gvkey, curcd, datadate
+            ORDER BY datadate, source <> 'GLOBAL', n
+            ) = 1
+        )
 
-        CREATE OR REPLACE TABLE helpers2 AS
         SELECT
         *,
         ROW_NUMBER() OVER (
@@ -3936,13 +6181,7 @@ def add_helper_vars(paths: DataPaths, data):
         ) AS count
         FROM helpers1
         ORDER BY gvkey, curcd, datadate
-        ;
-
-        ALTER TABLE helpers2 DROP COLUMN gvkey_1;
-        ALTER TABLE helpers2 DROP COLUMN curcd_1;
-        ALTER TABLE helpers2 DROP COLUMN datadate_1;
-        ALTER TABLE helpers2 DROP COLUMN rn;
-    """)
+        """).pl()
 
     c1 = (
         (col("dltis").is_null())
@@ -3953,7 +6192,7 @@ def add_helper_vars(paths: DataPaths, data):
     c2 = (col("dlcch").is_null()) & (col("count") <= 12)
     sort_vars = ["gvkey", "curcd", "datadate"]
 
-    base = con.table("helpers2").to_polars().rename({"at_var": "at"}).lazy()
+    base = helpers2.rename({"at_var": "at"}).lazy()
     base = base.sort(sort_vars).with_columns(
         [
             pl.when(col(var) >= 0).then(col(var)).otherwise(fl_none()).alias(var)
@@ -4605,7 +6844,7 @@ def ohlson_o(df, name="o_score"):
     Steps:
         1) Build features: lev=debt/at_x, roe=nix_x/at_x, cacl=cl_x/ca_x, lat=log(at_x),
         wc=(ca_x−cl_x)/at_x, ffo=(pi_x+dp)/lt, neg_eq=1[lt>at_x], neg_earn=1[both nix_x<0], nich=(Δnix)/( |nix|+|nix₋₁| ).
-        2) Apply linear index: −1.32 −0.407*lat +6.03*lev +1.43*wc +0.076*cacl −1.72*neg_eq −2.37*roe −1.83*ffo +0.285*neg_earn −0.52*nich.
+        2) Apply linear index: −1.32 −0.407*lat +6.03*lev −1.43*wc +0.076*cacl −1.72*neg_eq −2.37*roe −1.83*ffo +0.285*neg_earn −0.52*nich.
 
     Output:
         DataFrame with '{name}' continuous score.
@@ -4644,6 +6883,9 @@ def ohlson_o(df, name="o_score"):
                 -1.32
                 - 0.407 * col("__o_lat")
                 + 6.03 * col("__o_lev")
+                # Ohlson (1980) and the upstream SAS since 2025-03-05
+                # (ReplicationCrisis@b0b01d5a): more working capital lowers the
+                # distress score. The +1.43 the pre-2025 SAS carried was a bug.
                 - 1.43 * col("__o_wc")
                 + 0.076 * col("__o_cacl")
                 - 1.72 * col("__o_neg_eq")
@@ -4822,34 +7064,37 @@ def chg_var1_to_var2(df, name, var1, var2, horizon):
     return df
 
 
-def compute_earnings_persistence(paths: DataPaths, data_path, __n, __min):
+def compute_earnings_persistence(paths: DataPaths, data_path, __n, __min) -> pl.DataFrame:
     """
     Description:
         Earnings persistence: AR(1) of NI/AT (annual steps) with rolling cohorts.
 
     Steps:
-        1) Load gvkey,curcd,datadate,ni_x,at_x; create __ni_at=ni_x/at_x (at_x>0).
+        1) Read gvkey,curcd,datadate,ni_x,at_x in place; create __ni_at=ni_x/at_x (at_x>0).
         2) Keep obs with __ni_at and its 12-month lag; build calendar cohorts by month for N years.
         3) For each (gvkey,curcd,calc_date,grp) with ≥ __min obs, run OLS __ni_at on lag.
-        4) Aggregate to slope (ni_ar1) and residual std (ni_ivol); save.
+        4) Aggregate to slope (ni_ar1) and residual std (ni_ivol). ni_ar1 is null when
+           the lagged NI/AT does not vary in the window (regr_slope returns NaN). The
+           regressions and the std read their rows in datadate order: unordered, the float
+           sums follow DuckDB's thread scheduling and the low bits change between runs. The
+           order is total only if datadate is unique per (gvkey, curcd), which holds for
+           acc_std_ann/acc_std_qtr (deduplicated on gvkey, datadate). Both ni_ar1 and
+           ni_ivol are null when the std of lagged NI/AT in the window is at or below
+           NI_AT_MIN_STD, and ni_ar1 also when the slope is NaN (a NaN input).
 
     Output:
-        Writes 'ni_ar_res.parquet' with [gvkey, curcd, datadate, ni_ar1, ni_ivol].
+        DataFrame with [gvkey, curcd, datadate, ni_ar1, ni_ivol].
     """
 
     months = 12 * __n
-    con = ibis.duckdb.connect(
-        str(paths.interim_dir / "aux_earnings_pers.ddb"), threads=os.cpu_count()
-    )
-    con.create_table(
-        "raw_table",
-        pl.scan_parquet(data_path).select(["gvkey", "curcd", "datadate", "ni_x", "at_x"]).collect(),
-        overwrite=True,
-    )
-
-    con.raw_sql(f"""
-    CREATE OR REPLACE TABLE base_data AS
-    WITH base AS (
+    data = Path(data_path).as_posix()
+    with _duckdb_connect(paths) as con:
+        result = con.sql(f"""
+    WITH raw_table AS (
+      SELECT gvkey, curcd, datadate, ni_x, at_x
+      FROM read_parquet('{data}')
+    ),
+    base AS (
       SELECT
         gvkey,
         curcd,
@@ -4857,7 +7102,8 @@ def compute_earnings_persistence(paths: DataPaths, data_path, __n, __min):
         CASE WHEN at_x > 0 THEN ni_x / at_x END AS __ni_at,
         ROW_NUMBER() OVER (PARTITION BY gvkey, curcd ORDER BY datadate) AS rn
       FROM raw_table
-    )
+    ),
+    base_data AS (
     SELECT
       gvkey,
       curcd,
@@ -4868,15 +7114,17 @@ def compute_earnings_persistence(paths: DataPaths, data_path, __n, __min):
       END AS __ni_at_l1
     FROM base
     QUALIFY __ni_at IS NOT NULL AND __ni_at_l1 IS NOT NULL
-    ORDER BY gvkey, curcd, datadate;
+    ORDER BY gvkey, curcd, datadate
+    ),
 
-    CREATE OR REPLACE TABLE dates_apply AS
+    dates_apply AS (
     SELECT
       datadate,
       (ROW_NUMBER() OVER (ORDER BY datadate) % {months}) AS grp
-    FROM (SELECT DISTINCT datadate FROM base_data);
+    FROM (SELECT DISTINCT datadate FROM base_data)
+    ),
 
-    CREATE OR REPLACE TABLE calc_dates AS
+    calc_dates AS (
     SELECT
       a.datadate,
       b.datadate AS calc_date,
@@ -4885,9 +7133,10 @@ def compute_earnings_persistence(paths: DataPaths, data_path, __n, __min):
     JOIN dates_apply b
       ON a.datadate > make_date(EXTRACT(YEAR FROM b.datadate) - {__n}, 12, 31)
      AND a.datadate <= b.datadate
-     AND EXTRACT(MONTH FROM a.datadate) = EXTRACT(MONTH FROM b.datadate);
+     AND EXTRACT(MONTH FROM a.datadate) = EXTRACT(MONTH FROM b.datadate)
+    ),
 
-    CREATE OR REPLACE TABLE calc_data AS
+    calc_data AS (
     SELECT
       a.*,
       c.calc_date,
@@ -4898,23 +7147,27 @@ def compute_earnings_persistence(paths: DataPaths, data_path, __n, __min):
     QUALIFY COUNT(*) OVER (
       PARTITION BY a.gvkey, a.curcd, c.calc_date
     ) >= {__min}
-    ORDER BY a.gvkey, c.calc_date;
+    ORDER BY a.gvkey, c.calc_date
+    ),
 
-    CREATE OR REPLACE TABLE reg_results AS
-    WITH fit AS (
+    fit AS (
       SELECT
         gvkey,
         curcd,
         calc_grp,
         calc_date,
+        datadate,
         __ni_at,
         __ni_at_l1,
-        regr_slope(__ni_at, __ni_at_l1) OVER (
+        regr_slope(__ni_at, __ni_at_l1 ORDER BY datadate) OVER (
           PARTITION BY gvkey, curcd, calc_grp, calc_date
         ) AS slope,
-        regr_intercept(__ni_at, __ni_at_l1) OVER (
+        regr_intercept(__ni_at, __ni_at_l1 ORDER BY datadate) OVER (
           PARTITION BY gvkey, curcd, calc_grp, calc_date
-        ) AS intercept
+        ) AS intercept,
+        stddev_samp(__ni_at_l1 ORDER BY datadate) OVER (
+          PARTITION BY gvkey, curcd, calc_grp, calc_date
+        ) AS x_sd
       FROM calc_data
       WHERE __ni_at IS NOT NULL AND __ni_at_l1 IS NOT NULL
     ),
@@ -4924,7 +7177,9 @@ def compute_earnings_persistence(paths: DataPaths, data_path, __n, __min):
         curcd,
         calc_grp,
         calc_date,
+        datadate,
         slope,
+        x_sd,
         (__ni_at - (intercept + slope * __ni_at_l1)) AS resid
       FROM fit
     )
@@ -4932,16 +7187,14 @@ def compute_earnings_persistence(paths: DataPaths, data_path, __n, __min):
       gvkey,
       curcd,
       calc_date as datadate,
-      slope as ni_ar1,
-      stddev_samp(resid) AS ni_ivol,
+      CASE WHEN x_sd > {NI_AT_MIN_STD} AND NOT isnan(slope) THEN slope END AS ni_ar1,
+      CASE WHEN x_sd > {NI_AT_MIN_STD} THEN stddev_samp(resid ORDER BY datadate) END AS ni_ivol,
     FROM resids
-    GROUP BY gvkey, curcd, calc_grp, calc_date, slope
+    GROUP BY gvkey, curcd, calc_grp, calc_date, slope, x_sd
     HAVING COUNT(*) >= {__min}
-    ORDER BY gvkey, curcd, calc_date;
-    """)
-    con.table("reg_results").to_parquet(paths.interim_dir / "ni_ar_res.parquet")
-    con.disconnect()
-    (paths.interim_dir / "aux_earnings_pers.ddb").unlink(missing_ok=True)
+    ORDER BY gvkey, curcd, calc_date
+    """).pl()
+    return result
 
 
 def scale_me(var):
@@ -5576,16 +7829,16 @@ def add_earnings_persistence_and_expand(paths: DataPaths, df, data_path, lag_to_
         Attach AR(1) earnings persistence (ni_ar1, ni_ivol) and expand to public dates.
 
     Steps:
-        1) Run persistence job over input parquet (N=5 yrs, min=5) → 'ni_ar_res.parquet'.
+        1) Run persistence job over input parquet (N=5 yrs, min=5).
         2) Join on (gvkey,curcd,datadate); keep rows with data_available=1.
         3) Set start_date = datadate + lag_to_pub months; end_date = min(next_start−1mo, datadate+max_lag).
+           Records with end < start (two in the same month) are dropped, as SAS %expand does.
         4) Expand monthly between start/end to 'public_date'.
 
     Output:
         Expanded DataFrame keyed by (gvkey, public_date) with persistence fields.
     """
-    compute_earnings_persistence(paths, data_path, 5, 5)
-    earnings_pers = pl.scan_parquet(paths.interim_dir / "ni_ar_res.parquet")
+    earnings_pers = compute_earnings_persistence(paths, data_path, 5, 5).lazy()
     df = (
         df.join(earnings_pers, on=["gvkey", "curcd", "datadate"], how="left")
         .filter(col("data_available") == 1)
@@ -5600,6 +7853,7 @@ def add_earnings_persistence_and_expand(paths: DataPaths, df, data_path, lag_to_
             )
         )
         .drop("next_start_date")
+        .filter(col("end_date") >= col("start_date"))
     )
     return expand(
         data=df,
@@ -6019,63 +8273,43 @@ def create_acc_chars(
 
 
 @measure_time
-def combine_ann_qtr_chars(paths: DataPaths, ann_df_path, qtr_df_path, char_vars, q_suffix):
+def combine_ann_qtr_chars(
+    paths: DataPaths, ann_df_path: Path, qtr_df_path: Path, char_vars: list[str], q_suffix: str
+) -> None:
     """
     Description:
         Combine annual and quarterly characteristic panels, preferring fresher quarterly values at the same public_date.
+        A firm-month with only quarterly characteristics (e.g. before the first annual report) keeps them.
 
     Steps:
-        1) Load annual and quarterly files into DuckDB with row numbers.
-        2) Left-join on (gvkey, public_date); for each char_var choose quarterly value if present and more recent (datadate_qitem > datadate).
-        3) Drop redundant join and dated columns; dedupe on (gvkey, public_date).
+        1) Full outer join the two parquet files on (gvkey, public_date); USING merges the keys, and
+           source comes from whichever side has it. Both inputs are unique on (gvkey, public_date)
+           (create_acc_chars ends with that unique), so the join is one-to-one.
+        2) For each char_var take the quarterly value if the annual one is null, or if the quarterly
+           one is present and more recent (quarterly datadate > annual datadate).
+        3) Sort by (gvkey, public_date) and write to parquet in one COPY.
 
     Output:
         Writes 'acc_chars_world.parquet' merged panel.
     """
-    (paths.interim_dir / "aux_aqtr_chars.ddb").unlink(missing_ok=True)
-    con = ibis.duckdb.connect(str(paths.interim_dir / "aux_aqtr_chars.ddb"), threads=os.cpu_count())
-    con.create_table(
-        "ann",
-        con.read_parquet(ann_df_path).mutate(n1=ibis.row_number()),
-        overwrite=True,
+    chars_sql = ",\n".join(
+        f'CASE WHEN a."{var}" IS NULL OR (q."{var}{q_suffix}" IS NOT NULL AND q.datadate > a.datadate) '
+        f'THEN q."{var}{q_suffix}" ELSE a."{var}" END AS "{var}"'
+        for var in char_vars
     )
-    con.create_table(
-        "qtr",
-        con.read_parquet(qtr_df_path)
-        .mutate(n2=ibis.row_number())
-        .rename({"datadate_qitem": "datadate", "source_qitem": "source"}),
-        overwrite=True,
-    )
-    ann = con.table("ann")
-    qtr = con.table("qtr")
-    combined = ann.left_join(qtr, [ann.gvkey == qtr.gvkey, ann.public_date == qtr.public_date])
-    drop_columns = [
-        "datadate",
-        f"datadate{q_suffix}",
-        "gvkey_right",
-        "public_date_right",
-        "source_qitem",
-    ] + [f"{ann_var}{q_suffix}" for ann_var in char_vars]
-    subs = {}
-    for ann_var in char_vars:
-        qtr_var = f"{ann_var}{q_suffix}"
-        subs[ann_var] = ibis.ifelse(
-            combined[ann_var].isnull()
-            | (combined[qtr_var].notnull() & (combined[f"datadate{q_suffix}"] > combined.datadate)),
-            combined[qtr_var],
-            combined[ann_var],
-        )
-    combined = (
-        combined.mutate(subs)
-        .drop(drop_columns)
-        .order_by(["gvkey", "public_date", "n1", "n2"])
-        .distinct(on=["gvkey", "public_date"], keep="first")
-        .drop(["n1", "n2"])
-        .order_by(["gvkey", "public_date"])
-    )
-    combined.to_parquet(paths.interim_dir / "acc_chars_world.parquet")
-    con.disconnect()
-    (paths.interim_dir / "aux_aqtr_chars.ddb").unlink(missing_ok=True)
+    with duckdb.connect(":memory:") as con:
+        con.execute(f"SET temp_directory = '{(paths.interim_dir / '__duckdb_tmp').as_posix()}'")
+        con.execute(f"""
+            COPY (
+              SELECT coalesce(a.source, q.source) AS source, gvkey, public_date,
+              {chars_sql}
+              FROM read_parquet('{ann_df_path.as_posix()}') AS a
+              FULL OUTER JOIN read_parquet('{qtr_df_path.as_posix()}') AS q
+                USING (gvkey, public_date)
+              ORDER BY gvkey, public_date
+            )
+            TO '{(paths.interim_dir / "acc_chars_world.parquet").as_posix()}' (FORMAT PARQUET);
+        """)
 
 
 def seasonality(data, ret_x, start_year, end_year):
@@ -6198,7 +8432,7 @@ def div_cols(i, spc=False):
     num = (
         col(f"{div_var}1m_me")
         if (i == 1)
-        else col(f"{div_var}1m_me").rolling_sum(window_size=i, min_periods=1).over("id")
+        else col(f"{div_var}1m_me").rolling_sum(window_size=i, min_samples=1).over("id")
     )
     return (
         pl.when((col("count") >= i) & (col("me") != 0)).then(num / col("me")).otherwise(fl_none())
@@ -6330,94 +8564,82 @@ def market_chars_monthly(paths: DataPaths, data_path, market_ret_path, local_cur
         .sort(["id", "eom"])
     )
 
-    data.collect(streaming=True).write_parquet(paths.interim_dir / "market_chars_m.parquet")
+    # In-memory: the streaming engine runs each of seasonality()'s ~260 shift() terms as its own node
+    # and is about 3x slower here.
+    data.collect(engine="in-memory").write_parquet(paths.interim_dir / "market_chars_m.parquet")
 
 
 @measure_time
-def firm_age(paths: DataPaths, data_path):
+def firm_age(paths: DataPaths, data_path, bypass_crsp: bool = False):
     """
     Description:
-        Compute firm age in months using earliest of CRSP, Compustat accounting, or Compustat returns dates.
+        Compute firm age in months using the full-history Compustat age anchor,
+        optional CRSP history, and the first row in the working stock panel.
 
     Steps:
-        1) Load identifiers/dates from inputs; get earliest dates per gvkey/permco.
-        2) Join earliest sources to each (id, eom); also get first observed eom per id.
-        3) Age = months between eom and min(first_obs, first_alt). Write result.
+        1) Read the compact, unfiltered Compustat age anchor produced during download, in place
+           with DuckDB.
+        2) When CRSP is enabled, get its earliest date per permco; bypass mode
+           never reads a CRSP file.
+        3) Join earliest sources to each (id, eom): the company's first accounting and
+           return years, and the security's first daily price; also get first observed
+           eom per id.
+        4) Age = months between eom and min(first_obs, first_alt). Write result.
 
     Output:
         'firm_age.parquet' with [id, eom, age].
-    """
-    con = ibis.duckdb.connect(threads=os.cpu_count())
-    data = con.read_parquet(data_path).select(["gvkey", "permco", "id", "eom"])
-    comp_secm = con.read_parquet(paths.raw_tables_dir / "comp_secm.parquet").select(
-        ["gvkey", "datadate"]
-    )
-    comp_gsecm = (
-        con.read_parquet(paths.raw_tables_dir / "comp_g_secd.parquet")
-        .filter(_.monthend == 1)
-        .select(["gvkey", "datadate"])
-    )
-    comp_ret_age = (
-        comp_secm.union(comp_gsecm)
-        .group_by("gvkey")
-        .agg(comp_ret_first=_.datadate.min())
-        .mutate(
-            comp_ret_first=(
-                (_.comp_ret_first - ibis.interval(years=1)).year().cast("string") + "-12-31"
-            ).cast("date")
-        )
-    )
-    comp_funda = con.read_parquet(paths.raw_tables_dir / "comp_funda.parquet").select(
-        ["gvkey", "datadate"]
-    )
-    comp_gfunda = con.read_parquet(paths.raw_tables_dir / "comp_g_funda.parquet").select(
-        ["gvkey", "datadate"]
-    )
-    comp_acc_age = (
-        comp_funda.union(comp_gfunda)
-        .group_by("gvkey")
-        .agg(comp_acc_first=_.datadate.min())
-        .mutate(
-            comp_acc_first=(
-                (_.comp_acc_first - ibis.interval(years=1)).year().cast("string") + "-12-31"
-            ).cast("date")
-        )
-    )
-    crsp_age = (
-        con.read_parquet(paths.interim_dir / "raw_data_dfs" / "crsp_msf_v2_aug.parquet")
-        .group_by("permco")
-        .agg(crsp_first=_.mthcaldt.min())
-    )
-    con.create_table("data", data.to_polars())
-    con.create_table("comp_ret_age", comp_ret_age.to_polars())
-    con.create_table("comp_acc_age", comp_acc_age.to_polars())
-    con.create_table("crsp_age", crsp_age.to_polars())
-    sql_query = """
-                    CREATE TABLE age1 AS
-                    SELECT
-                        a.id,
-                        a.eom,
-                        LEAST(b.crsp_first, c.comp_acc_first, d.comp_ret_first) AS first_obs
-                    FROM data AS a
-                    LEFT JOIN crsp_age AS b ON a.permco = b.permco
-                    LEFT JOIN comp_acc_age AS c ON a.gvkey = c.gvkey
-                    LEFT JOIN comp_ret_age AS d ON a.gvkey = d.gvkey;
 
-                    CREATE TABLE age2 AS
-                    SELECT  *, MIN(eom) OVER (PARTITION BY id) AS first_alt
-                    FROM age1;
-
-                    CREATE TABLE age3 AS
-                    SELECT
-                        id, eom,
-                        (DATE_PART('year', eom) - DATE_PART('year', LEAST(first_obs, first_alt))) * 12 +
-                        (DATE_PART('month', eom) - DATE_PART('month', LEAST(first_obs, first_alt))) AS age
-                    FROM age2
-                    ORDER BY id, eom;
+    Note:
+        The first daily price is taken as it is, not moved to the previous year-end:
+        it is where a full-history panel starts (first_alt), so a run over a shorter
+        window gets the same age as a full-history run.
     """
-    con.raw_sql(sql_query)
-    con.table("age3").to_parquet(paths.interim_dir / "firm_age.parquet")
-    con.disconnect()
+    data = Path(data_path).as_posix()
+    anchor = (paths.raw_tables_dir / "comp_age_anchor.parquet").as_posix()
+    crsp_msf = (paths.interim_dir / "raw_data_dfs" / "crsp_msf_v2_aug.parquet").as_posix()
+    out = (paths.interim_dir / "firm_age.parquet").as_posix()
+    if bypass_crsp:
+        crsp_age = "SELECT NULL::BIGINT AS permco, NULL::DATE AS crsp_first WHERE FALSE"
+    else:
+        crsp_age = (
+            f"SELECT permco, MIN(mthcaldt) AS crsp_first FROM read_parquet('{crsp_msf}') "
+            "GROUP BY permco"
+        )
+    with _duckdb_connect(paths) as con:
+        con.execute(f"""
+        COPY (
+            WITH crsp_age AS ({crsp_age}),
+            age1 AS (
+                SELECT
+                    a.id,
+                    a.eom,
+                    LEAST(
+                        b.crsp_first,
+                        CASE WHEN c.comp_acc_first IS NULL THEN NULL ELSE
+                          MAKE_DATE(YEAR(c.comp_acc_first) - 1, 12, 31)
+                        END,
+                        CASE WHEN c.comp_ret_first IS NULL THEN NULL ELSE
+                          MAKE_DATE(YEAR(c.comp_ret_first) - 1, 12, 31)
+                        END,
+                        d.comp_dprc_first
+                    ) AS first_obs
+                FROM read_parquet('{data}') AS a
+                LEFT JOIN crsp_age AS b ON a.permco = b.permco
+                LEFT JOIN read_parquet('{anchor}') AS c ON a.gvkey = c.gvkey AND c.iid IS NULL
+                LEFT JOIN read_parquet('{anchor}') AS d ON a.gvkey = d.gvkey AND a.iid = d.iid
+            ),
+            age2 AS (
+                SELECT *, MIN(eom) OVER (PARTITION BY id) AS first_alt
+                FROM age1
+            )
+            SELECT
+                id, eom,
+                (DATE_PART('year', eom) - DATE_PART('year', LEAST(first_obs, first_alt))) * 12 +
+                (DATE_PART('month', eom) - DATE_PART('month', LEAST(first_obs, first_alt))) AS age
+            FROM age2
+            ORDER BY id, eom
+        ) TO '{out}' (FORMAT PARQUET)
+        """)
 
 
 def char_pf_rets():
@@ -6442,6 +8664,24 @@ def char_pf_rets():
     return [lms, smb]
 
 
+def _ensure_ff_portfolio_columns(df: pl.DataFrame) -> pl.DataFrame:
+    """Add empty FF size-by-characteristic buckets omitted by an eager pivot."""
+    required = (
+        "small_low",
+        "small_mid",
+        "small_high",
+        "big_low",
+        "big_mid",
+        "big_high",
+    )
+    missing = [
+        pl.lit(None, dtype=pl.Float64).alias(column)
+        for column in required
+        if column not in df.columns
+    ]
+    return df.with_columns(missing) if missing else df
+
+
 def sort_ff_style(char, min_stocks_bp, min_stocks_pf, date_col, data, sf):
     """
     Description:
@@ -6460,10 +8700,7 @@ def sort_ff_style(char, min_stocks_bp, min_stocks_pf, date_col, data, sf):
     # print(f"Executing sort_ff_style for {char}", flush=True)
     c1 = (
         ((col("size_grp_l").is_in(["small", "large", "mega"])) & (col("excntry_l") != "USA"))
-        | (
-            ((col("crsp_exchcd_l") == 1) | (col("comp_exchg_l") == 11))
-            & (col("excntry_l") == "USA")
-        )
+        | (((col("crsp_nyse_l") == 1) | (col("comp_exchg_l") == 11)) & (col("excntry_l") == "USA"))
     ) & col(f"{char}_l").is_not_null()
     char_pf_exp = (
         pl.when(col(f"{char}_l") >= col("bp_p70"))
@@ -6513,6 +8750,7 @@ def sort_ff_style(char, min_stocks_bp, min_stocks_pf, date_col, data, sf):
         )
         .collect()
         .pivot(values="ret_exc", index=["excntry", date_col], on="combined_pf")
+        .pipe(_ensure_ff_portfolio_columns)
         .select(["excntry", date_col, *char_pf_rets()])
         .sort(["excntry", date_col])
     )
@@ -6552,7 +8790,7 @@ def ap_factors(
     sf_cond = (col("ret_lag_dif") == 1) if freq == "m" else (col("ret_lag_dif") <= 5)
     lag_vars = [
         "comp_exchg",
-        "crsp_exchcd",
+        "crsp_nyse",
         "exch_main",
         "obs_main",
         "common",
@@ -6669,7 +8907,9 @@ def prep_data_factor_regs(
         Prepare monthly panel for factor regressions (join data with factors, filter, winsorize).
 
     Steps:
-        1) Create __msf1: join msf with factors on (excntry, eom); keep ret_exc, mktrf, hml, smb_ff and valid monthly obs.
+        1) Create __msf1: join msf with factors on (excntry, eom); keep ret, ret_exc,
+           mktrf, hml, smb_ff and valid monthly obs. Raw ``ret`` is retained so
+           rolling CAPM / factor-reg stats can apply the constant-return guard.
         2) Add integer date (aux_date) and cast id_int.
         3) Winsorize ret_exc by eom at configurable percentile bounds into __msf2.
 
@@ -6678,13 +8918,11 @@ def prep_data_factor_regs(
     """
 
     (paths.interim_dir / "aux_factor_regs.ddb").unlink(missing_ok=True)
-    con = ibis.duckdb.connect(
-        str(paths.interim_dir / "aux_factor_regs.ddb"), threads=os.cpu_count()
-    )
+    con = _duckdb_connect(paths, paths.interim_dir / "aux_factor_regs.ddb")
 
     data_path_posix = Path(data_path).as_posix()
     fcts_path_posix = Path(fcts_path).as_posix()
-    con.raw_sql(f"""
+    con.execute(f"""
     CREATE OR REPLACE VIEW data_msf AS
     SELECT *
     FROM read_parquet('{data_path_posix}');
@@ -6699,6 +8937,7 @@ def prep_data_factor_regs(
         a.id,
         CAST(a.id AS INTEGER) AS id_int,
         a.eom,
+        a.ret,
         a.ret_exc,
         a.ret_lag_dif,
         b.mktrf,
@@ -6721,7 +8960,7 @@ def prep_data_factor_regs(
         AND b.mktrf    IS NOT NULL
     )
     SELECT
-        id, id_int, eom, ret_lag_dif, mktrf, hml, smb_ff, aux_date,
+        id, id_int, eom, ret, ret_lag_dif, mktrf, hml, smb_ff, aux_date,
         GREATEST(
             QUANTILE_DISC(ret_exc, {lower}) OVER w,
             LEAST(
@@ -6736,33 +8975,32 @@ def prep_data_factor_regs(
 
 
 @measure_time
-def market_beta(paths: DataPaths, output_path, data_path, fcts_path, __n, __min):
+def market_beta(
+    paths: DataPaths, output_path, data_path, fcts_path, __n, __min, end_date: date = END_DATE
+):
     """
     Description:
         Estimate rolling CAPM betas and idiosyncratic vol for each stock.
 
     Steps:
         1) Prep data via prep_data_factor_regs; load '__msf2' lazily.
-        2) Generate rolling-window mappings; run process_map_chunks(..., 'capm') per mapping.
+        2) Generate staggered window specs; run process_window(..., 'capm') per window.
         3) Map back to ids/dates; select beta_{__n}m and ivol_capm_{__n}m; sort.
 
     Output:
         Parquet at output_path with [id, eom, beta_{__n}m, ivol_capm_{__n}m].
     """
-    con = prep_data_factor_regs(paths, data_path, fcts_path)
-    base_data = con.table("__msf2").to_polars().lazy()
-    aux_maps = gen_aux_maps(__n)
-    df = pl.concat(
-        [process_map_chunks(base_data, mapping, "capm", __n, __min) for mapping in aux_maps]
-    ).collect()
-    ids = con.table("__msf2").select(["id", "id_int"]).distinct().to_polars()
-    dates = (
-        con.table("__msf2")
-        .select(["aux_date", "eom"])
-        .distinct()
-        .to_polars()
-        .with_columns(col("aux_date").cast(pl.Int32))
-    )
+    with prep_data_factor_regs(paths, data_path, fcts_path) as con:
+        base_data = con.table("__msf2").pl().lazy()
+        df = pl.concat(
+            [process_window(base_data, w, "capm", __n, __min) for w in gen_aux_windows(__n)]
+        ).collect()
+        ids = con.sql("SELECT DISTINCT id, id_int FROM __msf2").pl()
+        dates = (
+            con.sql("SELECT DISTINCT aux_date, eom FROM __msf2")
+            .pl()
+            .with_columns(col("aux_date").cast(pl.Int32))
+        )
     res = (
         df.with_columns(col("aux_date").cast(pl.Int32))
         .join(ids, how="inner", on="id_int")
@@ -6778,17 +9016,26 @@ def market_beta(paths: DataPaths, output_path, data_path, fcts_path, __n, __min)
         .sort(["id", "eom"])
     )
     res.write_parquet(output_path)
-    con.disconnect()
 
 
 @measure_time
-def residual_momentum(paths: DataPaths, output_path, data_path, fcts_path, __n, __min, incl, skip):
+def residual_momentum(
+    paths: DataPaths,
+    output_path,
+    data_path,
+    fcts_path,
+    __n,
+    __min,
+    incl,
+    skip,
+    end_date: date = END_DATE,
+):
     """
     Description:
         Compute residual momentum from FF3 regressions with rolling windows and skip/inclusion rules.
 
     Steps:
-        1) Prep '__msf2'; build window mappings; run process_map_chunks(..., 'res_mom', __n, __min, incl, skip).
+        1) Prep '__msf2'; build window specs; run process_window(..., 'res_mom', __n, __min, incl, skip).
         2) Join back ids/dates and keep resff3_{incl}_{skip}; sort.
 
     Output:
@@ -6797,23 +9044,20 @@ def residual_momentum(paths: DataPaths, output_path, data_path, fcts_path, __n, 
         as a *stem*, not a full path — the parameter name is a holdover from
         the pre-refactor signature.
     """
-    con = prep_data_factor_regs(paths, data_path, fcts_path)
-    base_data = con.table("__msf2").to_polars().lazy()
-    aux_maps = gen_aux_maps(__n)
-    df = pl.concat(
-        [
-            process_map_chunks(base_data, mapping, "res_mom", __n, __min, incl, skip)
-            for mapping in aux_maps
-        ]
-    ).collect()
-    ids = con.table("__msf2").select(["id", "id_int"]).distinct().to_polars()
-    dates = (
-        con.table("__msf2")
-        .select(["aux_date", "eom"])
-        .distinct()
-        .to_polars()
-        .with_columns(col("aux_date").cast(pl.Int32))
-    )
+    with prep_data_factor_regs(paths, data_path, fcts_path) as con:
+        base_data = con.table("__msf2").pl().lazy()
+        df = pl.concat(
+            [
+                process_window(base_data, w, "res_mom", __n, __min, incl, skip)
+                for w in gen_aux_windows(__n)
+            ]
+        ).collect()
+        ids = con.sql("SELECT DISTINCT id, id_int FROM __msf2").pl()
+        dates = (
+            con.sql("SELECT DISTINCT aux_date, eom FROM __msf2")
+            .pl()
+            .with_columns(col("aux_date").cast(pl.Int32))
+        )
     res = (
         df.with_columns(col("aux_date").cast(pl.Int32))
         .join(ids, how="inner", on="id_int")
@@ -6822,21 +9066,37 @@ def residual_momentum(paths: DataPaths, output_path, data_path, fcts_path, __n, 
         .sort(["id", "eom"])
     )
     res.write_parquet(paths.interim_dir / f"{output_path}_{incl}_{skip}.parquet")
-    con.disconnect()
+
+
+def zero_obs_gate_ok() -> pl.Expr:
+    """
+    Description:
+        Source-conditional quality screen for months with many zero local-return days.
+
+    Steps:
+        1) CRSP-sourced rows (source_crsp == 1) always pass.
+        2) Compustat rows pass only when zero_obs < 10.
+
+    Output:
+        Boolean Polars expression usable in .filter().
+    """
+    return (pl.col("source_crsp") == 1) | (pl.col("zero_obs") < 10)
 
 
 @measure_time
 def prepare_daily(paths: DataPaths, data_path, fcts_path):
     """
     Description:
-        Build daily dataset: align returns with factors, shrink dtypes, and create helpers.
+        Build daily dataset: align returns with factors and create helpers.
 
     Steps:
         1) Join daily stock data with daily factors; filter rows with mktrf.
         2) Create zero_obs flags per (id,eom); cap returns to lag ≤14 days; compute prc_adj.
         3) Write dsf1.parquet and id_int_key.parquet.
-        4) Build market lead/lag series per day and write mkt_lead_lag.parquet.
-        5) Build 3-day rolling sums for stock and market excess returns; filter to non-null sums and zero_obs<10; write corr_data.parquet.
+        4) Build market lead/lag series per day (dropping null mktrf) and write mkt_lead_lag.parquet.
+        5) Build 3-day rolling sums for stock and market excess returns; filter to non-null
+           sums and zero_obs_gate_ok(); keep raw ``ret`` for constant-window guards;
+           write corr_data.parquet.
 
     Output:
         Parquets: dsf1.parquet, id_int_key.parquet, mkt_lead_lag.parquet, corr_data.parquet.
@@ -6848,6 +9108,7 @@ def prepare_daily(paths: DataPaths, data_path, fcts_path):
             [
                 "excntry",
                 "id",
+                "source_crsp",
                 "date",
                 "eom",
                 "prc",
@@ -6876,9 +9137,6 @@ def prepare_daily(paths: DataPaths, data_path, fcts_path):
         )
         .drop(["ret_lag_dif", "ret_local", "adjfct", "prc", "dolvol"])
         .sort(["id_int", "date"])
-        .select(
-            pl.all().shrink_dtype()
-        )  # For computers without enough memory, use this line to apply dtype shrinking
     )
     dsf1.collect().write_parquet(paths.interim_dir / "dsf1.parquet")
 
@@ -6889,19 +9147,19 @@ def prepare_daily(paths: DataPaths, data_path, fcts_path):
 
     mkt_lead_lag = (
         fcts.select(["excntry", "date", "mktrf", col("date").dt.month_end().alias("eom")])
+        .filter(col("mktrf").is_not_null())
         .sort(["excntry", "date"])
         .with_columns(
             mktrf_ld1=col("mktrf").shift(-1).over(["excntry", "eom"]),
             mktrf_lg1=col("mktrf").shift(1).over(["excntry"]),
         )
-        .select(pl.all().shrink_dtype())
         .sort(["excntry", "date"])
     )
     mkt_lead_lag.collect().write_parquet(paths.interim_dir / "mkt_lead_lag.parquet")
 
     corr_data = (
         pl.scan_parquet(paths.interim_dir / "dsf1.parquet")
-        .select(["ret_exc", "id_int", "date", "mktrf", "eom", "zero_obs"])
+        .select(["ret_exc", "ret", "id_int", "date", "mktrf", "eom", "zero_obs", "source_crsp"])
         .sort(["id_int", "date"])
         .with_columns(
             ret_exc_3l=(col("ret_exc") + col("ret_exc").shift(1) + col("ret_exc").shift(2)).over(
@@ -6912,12 +9170,10 @@ def prepare_daily(paths: DataPaths, data_path, fcts_path):
             ),
         )
         .filter(
-            col("ret_exc_3l").is_not_null()
-            & col("mkt_exc_3l").is_not_null()
-            & (col("zero_obs") < 10)
+            col("ret_exc_3l").is_not_null() & col("mkt_exc_3l").is_not_null() & zero_obs_gate_ok()
         )
-        .select(["id_int", "eom", "ret_exc_3l", "mkt_exc_3l"])
-        .select(pl.all().shrink_dtype())
+        # Keep raw `ret` so mktcorr can guard on RF-immune constantness.
+        .select(["id_int", "eom", "ret_exc_3l", "mkt_exc_3l", "ret"])
         .sort(["id_int", "eom"])
     )
     corr_data.collect().write_parquet(paths.interim_dir / "corr_data.parquet")
@@ -7261,6 +9517,7 @@ def create_world_data_prelim(
     """
     Description:
         Build preliminary world dataset by merging returns, market characteristics, and accounting data.
+        The right-side inputs must be unique on their join keys, or msf rows are duplicated.
 
     Steps:
         1) Load msf (stock returns), monthly market chars, and accounting chars parquet files.
@@ -7648,6 +9905,7 @@ def finish_daily_chars(paths: DataPaths, output_path):
         2) Outer join on (id, eom).
         3) Add betabab (beta * rvol / mktvol) and rmax5_rvol ratio.
         4) Drop helper columns.
+        5) Scrub residual NaN/inf across all float columns to null.
 
     Output:
         '{output_path}' parquet with final daily characteristics.
@@ -7656,30 +9914,57 @@ def finish_daily_chars(paths: DataPaths, output_path):
     r1 = pl.scan_parquet(paths.interim_dir / "roll_apply_daily.parquet").with_columns(
         col("id").cast(pl.Int64)
     )
-    daily_chars = bidask.join(r1, how="outer_coalesce", on=["id", "eom"])
+    daily_chars = bidask.join(r1, how="full", coalesce=True, on=["id", "eom"])
     daily_chars = daily_chars.with_columns(
         betabab_1260d=col("corr_1260d") * col("rvol_252d") / col("__mktvol_252d"),
         rmax5_rvol_21d=col("rmax5_21d") / col("rvol_252d"),
     ).drop("__mktvol_252d")
+
+    # Scrub residual NaN/inf across float columns (backstop for edge cases the
+    # per-characteristic constant-window guards do not catch).
+    float_cols = [name for name, dtype in daily_chars.collect_schema().items() if dtype.is_float()]
+    daily_chars = daily_chars.with_columns(
+        pl.when(pl.col(c).is_finite()).then(pl.col(c)).otherwise(None).alias(c) for c in float_cols
+    )
+
     daily_chars.collect().write_parquet(output_path)
 
 
 def z_ranks(data, var, __min, sort):
+    """
+    Description:
+        Compute standardized within-country z-scores for a variable.
+
+    Steps:
+        1) Rank variable by eom within each country (ascending/descending).
+        2) Keep months with at least __min stocks.
+        3) Standardize rank by its mean and sample std within (excntry, eom), both computed
+           exactly from integer rank sums so the z-score does not depend on row order or
+           thread count.
+        4) Clean NaN values.
+
+    Output:
+        DataFrame with ['excntry','id','eom', z_{var}].
+    """
     order = sort != "ascending"
-    exp_z_var = (col("rank") - pl.mean("rank").over(["excntry", "eom"])) / pl.std("rank").over(
-        ["excntry", "eom"]
-    )
+    # Average ranks are multiples of 0.5, so with t = 2*rank the group's rank mean is
+    # (n+1)/2 and its squared deviations sum to (sum(t^2) - n(n+1)^2)/4, both exact.
+    # pl.mean/pl.std over() add floats in an order that can change between runs.
+    n = pl.len().over(["excntry", "eom"]).cast(pl.Int64)
+    t = (2 * col("rank")).cast(pl.Int64)
+    sq_dev_x4 = (t * t).sum().over(["excntry", "eom"]) - n * (n + 1) * (n + 1)
+    exp_z_var = (col("rank") - (n + 1) / 2) / (sq_dev_x4 / (4 * (n - 1))).sqrt()
     z_df = (
-        data.filter(col(var).is_not_nan())
+        data.filter(col(var).is_finite())
         .filter(pl.count(var).over(["excntry", "eom"]) >= __min)
         .with_columns(
             rank=col(var).rank(method="average", descending=order).over(["excntry", "eom"])
         )
         .select(["excntry", "id", "eom", exp_z_var.alias(f"z_{var}")])
         .with_columns(
-            pl.when(col(f"z_{var}").is_nan())
-            .then(fl_none())
-            .otherwise(col(f"z_{var}"))
+            pl.when(col(f"z_{var}").is_finite())
+            .then(col(f"z_{var}"))
+            .otherwise(fl_none())
             .alias(f"z_{var}")
         )
         .filter(col(f"z_{var}").is_not_null())
@@ -7691,16 +9976,18 @@ def z_ranks(data, var, __min, sort):
 def quality_minus_junk(paths: DataPaths, data_path, min_stks):
     """
     Description:
-        Compute standardized within-country z-scores for a variable.
+        Compute quality-minus-junk scores from within-country z-ranks.
 
     Steps:
-        1) Rank variable by eom within each country (ascending/descending).
-        2) Keep months with at least __min stocks.
-        3) Standardize rank by mean/std within (excntry, eom).
-        4) Clean NaN values.
+        1) Keep common, primary, main-exchange securities with non-null ret_exc and me.
+        2) z-rank the 16 quality inputs within (excntry, eom).
+        3) Average them into profitability, growth and safety composites, rounded to 10
+           decimals so composites equal up to floating-point noise tie exactly.
+        4) z-rank each composite (qmj_prof, qmj_growth, qmj_safety), then z-rank their
+           mean, also rounded to 10 decimals (qmj).
 
     Output:
-        LazyFrame with ['excntry','id','eom', z_{var}].
+        interim/qmj.parquet with ['excntry','id','eom','qmj_prof','qmj_growth','qmj_safety','qmj'].
     """
     z_vars = [
         "gp_at",
@@ -7771,22 +10058,23 @@ def quality_minus_junk(paths: DataPaths, data_path, min_stks):
     )
     # NOTE: input must be unique on (excntry, eom, id) — guaranteed upstream by
     # construction of world_data_-1. Duplicate keys would fan out multiplicatively
-    # across the 16+3 full joins below and panic at the Polars frame-length limit.
+    # across the 16+3 joins below. The joins are left joins because each z-rank
+    # frame is filtered from qmj itself, so its keys are a subset of qmj's.
     qmj = pl.scan_parquet(data_path).filter(c1).select(cols).sort(["excntry", "eom"]).collect()
     for var_z, dir in zip(z_vars, direction, strict=True):
         __z = z_ranks(qmj, var_z, min_stks, dir)
-        qmj = qmj.join(__z, how="full", coalesce=True, on=["excntry", "eom", "id"])
+        qmj = qmj.join(__z, how="left", on=["excntry", "eom", "id"])
 
     qmj = qmj.with_columns(
         __prof=pl.mean_horizontal(
             "z_gp_at", "z_ni_be", "z_ni_at", "z_ocf_at", "z_gp_sale", "z_oaccruals_at"
-        ),
+        ).round(10),
         __growth=pl.mean_horizontal(
             "z_gpoa_ch5", "z_roe_ch5", "z_roa_ch5", "z_cfoa_ch5", "z_gmar_ch5"
-        ),
+        ).round(10),
         __safety=pl.mean_horizontal(
             "z_betabab_1260d", "z_debt_at", "z_o_score", "z_z_score", "z___evol"
-        ),
+        ).round(10),
     ).select(["excntry", "id", "eom", "__prof", "__growth", "__safety"])
 
     ranks = {
@@ -7795,10 +10083,12 @@ def quality_minus_junk(paths: DataPaths, data_path, min_stks):
     }
     qmj = (
         qmj.select(["excntry", "id", "eom"])
-        .join(ranks["prof"], how="full", coalesce=True, on=["excntry", "id", "eom"])
-        .join(ranks["growth"], how="full", coalesce=True, on=["excntry", "id", "eom"])
-        .join(ranks["safety"], how="full", coalesce=True, on=["excntry", "id", "eom"])
-        .with_columns(__qmj=(col("qmj_prof") + col("qmj_growth") + col("qmj_safety")) / 3)
+        .join(ranks["prof"], how="left", on=["excntry", "id", "eom"])
+        .join(ranks["growth"], how="left", on=["excntry", "id", "eom"])
+        .join(ranks["safety"], how="left", on=["excntry", "id", "eom"])
+        .with_columns(
+            __qmj=((col("qmj_prof") + col("qmj_growth") + col("qmj_safety")) / 3).round(10)
+        )
     )
     __qmj = z_ranks(qmj, "__qmj", min_stks, "ascending").rename({"z___qmj": "qmj"})
     qmj = qmj.join(__qmj, how="left", on=["excntry", "id", "eom"]).drop("__qmj")
@@ -7867,6 +10157,33 @@ def filter_world(paths: DataPaths):
     ).sink_parquet(paths.interim_dir / "world_data_output.parquet")
 
 
+def _flatten_country_partitions(out_dir: Path) -> None:
+    """
+    Description:
+        Turn DuckDB's 'excntry=<country>/' partition folders into '<country>.parquet' files.
+
+    Steps:
+        1) Map DuckDB's '__HIVE_DEFAULT_PARTITION__' (a null excntry) to 'null_country'.
+        2) Rename a single part file; merge several (DuckDB splits a partition once more
+           than partitioned_write_max_open_files partitions are open).
+        3) Remove the partition folder.
+
+    Output:
+        One '{country}.parquet' file per partition in out_dir.
+    """
+    for d in out_dir.glob("excntry=*"):
+        if d.is_dir():
+            country = d.name[len("excntry=") :]
+            if country == "__HIVE_DEFAULT_PARTITION__":
+                country = "null_country"
+            part_files = sorted(d.glob("*.parquet"))
+            if len(part_files) == 1:
+                part_files[0].rename(out_dir / f"{country}.parquet")
+            elif part_files:
+                pl.scan_parquet(part_files).sink_parquet(out_dir / f"{country}.parquet")
+            shutil.rmtree(d)
+
+
 @measure_time
 def save_main_data(paths: DataPaths) -> None:
     """
@@ -7896,10 +10213,12 @@ def save_main_data(paths: DataPaths) -> None:
         )
         .drop("dif_aux")
     )
-    data.select(pl.all().shrink_dtype()).sink_parquet(world_data_output_temp)
+    data.sink_parquet(world_data_output_temp)
     os.replace(world_data_output_temp, world_data_output)
 
     out_dir = paths.processed_dir / "characteristics"
+    # OVERWRITE empties all of characteristics/, including world_data.parquet, so
+    # save_full_files_and_cleanup (which writes world_data.parquet) must run after this.
     con = duckdb.connect()
     con.execute(f"""
     COPY (SELECT * FROM read_parquet('{world_data_output.as_posix()}'))
@@ -7912,25 +10231,25 @@ def save_main_data(paths: DataPaths) -> None:
       );
     """)
     con.close()
-    for d in out_dir.glob("excntry=*"):
-        if d.is_dir():
-            country = d.name[len("excntry=") :]
-            part_files = sorted(d.glob("*.parquet"))
-            if part_files:
-                part_files[0].rename(out_dir / f"{country}.parquet")
-            shutil.rmtree(d)
+    _flatten_country_partitions(out_dir)
 
 
 @measure_time
 def save_output_files(paths: DataPaths):
     """
     Description:
-        Copy main market returns and cutoff files to Output folder.
+        Copy main market returns and cutoff files to Python output folders and
+        emit SAS-compatible CSV copies.
 
     Steps:
         1) Copy parquet outputs from interim/ to other_output/.
         2) Includes market returns (monthly/daily) and cutoff files.
-        3) Interim files are preserved for downstream steps.
+        3) Write the five CSV files exported by the modified SAS main.sas to
+           processed/production/.
+        4) Write the Fama-French factors this run used (raw ff_factors_monthly,
+           every month) as fama_french_factors_monthly.csv, the source of the
+           research table of that name.
+        5) Interim files are preserved for downstream steps.
 
     Output:
         Files copied into 'other_output/' directory.
@@ -7947,6 +10266,31 @@ def save_output_files(paths: DataPaths):
     ):
         shutil.copy2(paths.interim_dir / name, other_output / name)
 
+    for name in (
+        "market_returns_daily",
+        "market_returns",
+        "nyse_cutoffs",
+        "return_cutoffs",
+        "return_cutoffs_daily",
+    ):
+        _write_sas_csv(
+            pl.scan_parquet(paths.interim_dir / f"{name}.parquet"),
+            paths.production_dir / f"{name}.csv",
+        )
+
+    # Explicit casts: the download can store the factors as decimals, and the
+    # table expects plain numbers and ISO dates.
+    _write_sas_csv(
+        pl.scan_parquet(paths.raw_tables_dir / "ff_factors_monthly.parquet")
+        .select(
+            pl.col("date").cast(pl.Date),
+            pl.col("mktrf", "smb", "hml", "rf", "year", "month", "umd").cast(pl.Float64),
+            pl.col("dateff").cast(pl.Date),
+        )
+        .sort("date"),
+        paths.production_dir / "fama_french_factors_monthly.csv",
+    )
+
 
 @measure_time
 def save_daily_ret(paths: DataPaths):
@@ -7961,10 +10305,29 @@ def save_daily_ret(paths: DataPaths):
 
     Output:
         'return_data/daily_rets_by_country/{country}.parquet' files for all countries.
+        Each file contains columns: id, date, me, ret, ret_local, ret_exc,
+        ret_exc_wins, ret_intraday, ret_overnight, ret_intraday_local,
+        ret_overnight_local. The excntry partition key is stripped from the
+        row data after partitioning.
     """
     data = (
         pl.scan_parquet(paths.interim_dir / "world_dsf_output.parquet")
-        .select(["excntry", "id", "date", "me", "ret", "ret_exc", "ret_exc_wins"])
+        .select(
+            [
+                "excntry",
+                "id",
+                "date",
+                "me",
+                "ret",
+                "ret_local",
+                "ret_exc",
+                "ret_exc_wins",
+                "ret_intraday",
+                "ret_overnight",
+                "ret_intraday_local",
+                "ret_overnight_local",
+            ]
+        )
         .with_columns(
             excntry=pl.when(col("excntry").is_null())
             .then(pl.lit("null_country"))
@@ -7986,13 +10349,7 @@ def save_daily_ret(paths: DataPaths):
       );
     """)
     con.close()
-    for d in out_dir.glob("excntry=*"):
-        if d.is_dir():
-            country = d.name[len("excntry=") :]
-            part_files = sorted(d.glob("*.parquet"))
-            if part_files:
-                part_files[0].rename(out_dir / f"{country}.parquet")
-            shutil.rmtree(d)
+    _flatten_country_partitions(out_dir)
 
 
 @measure_time
@@ -8030,12 +10387,12 @@ def save_full_files_and_cleanup(paths: DataPaths, clear_interim=True):
     Output:
         Compressed parquet files in return_data/ and characteristics/, cleanup of temp files.
     """
-    pl.scan_parquet(paths.interim_dir / "world_dsf_output.parquet").select(
-        pl.all().shrink_dtype()
-    ).sink_parquet(paths.processed_dir / "return_data" / "world_dsf.parquet")
-    pl.scan_parquet(paths.interim_dir / "world_data_output.parquet").select(
-        pl.all().shrink_dtype()
-    ).sink_parquet(paths.processed_dir / "characteristics" / "world_data.parquet")
+    pl.scan_parquet(paths.interim_dir / "world_dsf_output.parquet").sink_parquet(
+        paths.processed_dir / "return_data" / "world_dsf.parquet"
+    )
+    pl.scan_parquet(paths.interim_dir / "world_data_output.parquet").sink_parquet(
+        paths.processed_dir / "characteristics" / "world_data.parquet"
+    )
     if clear_interim:
         for child in paths.interim_dir.iterdir():
             if child.is_dir():
@@ -8056,29 +10413,40 @@ def save_monthly_ret(paths: DataPaths):
         Save monthly returns for world securities.
 
     Steps:
-        1) Load world_msf_output.parquet and select relevant columns.
-        2) Shrink dtypes and collect results.
-        3) Write to return_data/world_ret_monthly.parquet.
+        1) Load world_msf.parquet and select the SAS monthly-return columns.
+        2) Collect results.
+        3) Write to return_data/world_ret_monthly.parquet and
+           production/world_ret_monthly.csv.
 
     Output:
         Parquet file with monthly returns by country/security.
+
+    Note:
+        Reads the UNFILTERED world_msf, not world_msf_output. The production SAS
+        (save_monthly_ret_csv) exports scratch.world_msf with no screen, so the
+        file includes non-common securities (ETFs, funds, preferred, warrants),
+        secondary listings, and non-main-exchange observations — roughly half
+        the rows. The main filters exist in this file only as flag inputs
+        further upstream; applying them here dropped ~53k rows per month
+        relative to the SAS output.
     """
-    data = pl.scan_parquet(paths.interim_dir / "world_msf_output.parquet").select(
-        ["excntry", "id", "source_crsp", "eom", "me", "ret_exc", "ret", "ret_local", "ret_exc_wins"]
+    monthly = (
+        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
+        .select(["excntry", "id", "source_crsp", "eom", "ret_exc", "ret", "ret_local"])
+        .collect()
     )
-    data.select(pl.all().shrink_dtype()).collect().write_parquet(
-        paths.processed_dir / "return_data" / "world_ret_monthly.parquet"
-    )
+    monthly.write_parquet(paths.processed_dir / "return_data" / "world_ret_monthly.parquet")
+    _write_sas_csv(monthly, paths.production_dir / "world_ret_monthly.csv")
 
 
 @measure_time
-def merge_roll_apply_daily_results(paths: DataPaths):
+def merge_roll_apply_daily_results(paths: DataPaths, end_date: date = END_DATE):
     """
     Description:
         Merge rolling regression daily results into one dataset.
 
     Steps:
-        1) Build date index from earliest to END_DATE month.
+        1) Build date index from earliest to the runtime end-date month.
         2) Load id_int mapping and all '__roll*' parquet files (sorted for
            deterministic join order).
         3) Outer join them on (id_int, aux_date).
@@ -8088,16 +10456,10 @@ def merge_roll_apply_daily_results(paths: DataPaths):
     Output:
         'roll_apply_daily.parquet' with merged roll regression results.
     """
-    date_idx = END_DATE.month + END_DATE.year * 12
-    df_dates = pl.DataFrame(
-        {
-            "aux_date": [i + 1 for i in range(23112, date_idx + 1)],
-            "eom": [f"{i // 12}-{i % 12 + 1}-1" for i in range(23112, date_idx + 1)],
-        }
-    )
-    df_dates = df_dates.with_columns(
-        col("eom").str.strptime(pl.Date, "%Y-%m-%d").dt.month_end().alias("eom"),
+    date_idx = end_date.month + end_date.year * 12
+    df_dates = pl.DataFrame({"aux_date": range(23113, date_idx + 2)}).with_columns(
         col("aux_date").cast(pl.Int64),
+        eom=pl.date((col("aux_date") - 1) // 12, (col("aux_date") - 1) % 12 + 1, 1).dt.month_end(),
     )
     df_id = pl.scan_parquet(paths.interim_dir / "id_int_key.parquet")
     file_paths = sorted(
@@ -8111,7 +10473,7 @@ def merge_roll_apply_daily_results(paths: DataPaths):
     joint_file = pl.scan_parquet(file_paths[0])
     for i in file_paths[1:]:
         df_aux = pl.scan_parquet(i)
-        joint_file = joint_file.join(df_aux, how="outer_coalesce", on=["id_int", "aux_date"])
+        joint_file = joint_file.join(df_aux, how="full", coalesce=True, on=["id_int", "aux_date"])
 
     joint_file.with_columns(col("aux_date").cast(pl.Int64)).join(
         df_dates.lazy(),
@@ -8127,6 +10489,7 @@ def merge_world_data_prelim(paths: DataPaths):
     """
     Description:
         Combine preliminary world data with factor/regression outputs.
+        Each input must be unique on (id, eom), or world_data_prelim rows are duplicated.
 
     Steps:
         1) Load world_data_prelim and factor files (beta, resmom, mispricing, etc.).
@@ -8177,7 +10540,9 @@ def merge_qmj_to_world_data(paths: DataPaths):
 
 
 @measure_time
-def merge_industry_to_world_msf(paths: DataPaths):
+def merge_industry_to_world_msf(
+    paths: DataPaths, bypass_crsp: bool = False, company_codes: bool = False
+):
     """
     Description:
         Merge industry codes into world MSF dataset.
@@ -8186,127 +10551,116 @@ def merge_industry_to_world_msf(paths: DataPaths):
         1) Load __msf_world, comp_ind, and crsp_ind datasets.
         2) Join compustat and CRSP industry codes on matching keys.
         3) Coalesce SIC/NAICS from both sources.
-        4) Drop redundant columns.
+        4) Fill remaining missing SIC/NAICS from the latest dated industry row.
+           Preserve populated codes and save candidate provenance in
+           sic_history_fallback.parquet (now includes NAICS candidates too).
+        5) If ``company_codes``, fill SIC/NAICS still missing with the company's
+           current codes from comp.company / comp.g_company.
+
+    When ``bypass_crsp`` is True there is no CRSP industry file, so SIC/NAICS come
+    from Compustat only (no crsp_ind join), mirroring the SAS bypass path
+    (``coalesce(b.sic, .)``). See config.BYPASS_CRSP.
+
+    ``company_codes`` is on in regular runs and off in full-history runs. Many
+    stocks have no dated code: new listings without an annual report, and most
+    Canadian companies, whose historical SIC S&P rarely fills (3,628 of 46,947
+    stocks in September 2026). The current code matches the dated one for 99.6%
+    of 2025 annual reports, but for only 72–79% of those from the 1990s, so old
+    months keep the dated codes alone.
 
     Output:
         '__msf_world2.parquet' with industry codes appended.
     """
     __msf_world = pl.scan_parquet(paths.interim_dir / "__msf_world.parquet")
     comp_ind = pl.scan_parquet(paths.interim_dir / "comp_ind.parquet")
-    crsp_ind = pl.scan_parquet(paths.interim_dir / "crsp_ind.parquet").rename(
-        {"sic": "sic_crsp", "naics": "naics_crsp"}
+    __msf_world = __msf_world.join(
+        comp_ind, how="left", left_on=["gvkey", "eom"], right_on=["gvkey", "date"]
     )
-    __msf_world = (
-        __msf_world.join(comp_ind, how="left", left_on=["gvkey", "eom"], right_on=["gvkey", "date"])
-        .join(
-            crsp_ind,
-            how="left",
-            left_on=["permco", "permno", "eom"],
-            right_on=["permco", "permno", "date"],
+    if not bypass_crsp:
+        crsp_ind = pl.scan_parquet(paths.interim_dir / "crsp_ind.parquet").rename(
+            {"sic": "sic_crsp", "naics": "naics_crsp"}
         )
-        .with_columns(
-            sic=pl.coalesce(["sic", "sic_crsp"]),
-            naics=pl.coalesce(["naics", "naics_crsp"]),
+        __msf_world = (
+            __msf_world.join(
+                crsp_ind,
+                how="left",
+                left_on=["permco", "permno", "eom"],
+                right_on=["permco", "permno", "date"],
+            )
+            .with_columns(
+                sic=pl.coalesce(["sic", "sic_crsp"]),
+                naics=pl.coalesce(["naics", "naics_crsp"]),
+            )
+            .drop(["sic_crsp", "naics_crsp"])
         )
-        .drop(["sic_crsp", "naics_crsp"])
-    )
+    history = pl.scan_parquet(paths.raw_tables_dir / "comp_industry_history.parquet")
+    resolved = resolve_industry_history(
+        __msf_world.filter(pl.any_horizontal(pl.col("sic", "naics").is_null())).select(
+            "gvkey", "eom"
+        ),
+        history,
+    ).collect()
+    resolved.write_parquet(paths.interim_dir / "sic_history_fallback.parquet")
+    __msf_world = fill_missing_industry_codes(__msf_world, resolved.lazy())
+    if company_codes:
+        header = company_industry_codes(
+            pl.scan_parquet(paths.raw_tables_dir / "comp_company.parquet"),
+            pl.scan_parquet(paths.raw_tables_dir / "comp_g_company.parquet"),
+        )
+        __msf_world = fill_from_company_header(__msf_world, header)
     __msf_world.collect().write_parquet(paths.interim_dir / "__msf_world2.parquet")
 
 
 @measure_time
-def roll_apply_daily(paths: DataPaths, stats, sfx, __min):
+def roll_apply_daily(paths: DataPaths, stats, sfx, __min, end_date: date = END_DATE):
     """
     Description:
         Run rolling daily-stat calculations over grouped date windows and save results.
 
     Steps:
-        1) Generate date-group mappings from sfx (e.g., _21d → k=1, _252d → k=12).
+        1) Generate staggered window specs from sfx (e.g., _21d → k=1, _252d → k=12).
         2) Prepare base daily data per stat.
-        3) Apply process_map_chunks for each mapping and concat results.
+        3) Apply process_window for each window spec and concat results.
         4) Write to '__roll{sfx}_{stats}.parquet'.
 
     Output:
-        Parquet with per-(id_int, group_number) rolling metrics for `stats`.
+        Parquet with per-(id_int, aux_date) rolling metrics for `stats`.
     """
-    print(f"Processing {stats} - {sfx.replace('_', '')} - {__min}", flush=True)
-    aux_maps = gen_aux_maps(sfx)
+    _report_progress(f"Processing {stats} - {sfx.replace('_', '')} - {__min}")
     base_data = prepare_base_data(paths, stat=stats)
     results = pl.concat(
-        [process_map_chunks(base_data, mapping, stats, sfx, __min) for mapping in aux_maps]
+        [process_window(base_data, w, stats, sfx, __min) for w in gen_aux_windows(sfx)]
     )
     results.collect(engine="streaming").write_parquet(
         paths.interim_dir / f"__roll{sfx}_{stats}.parquet"
     )
 
 
-def gen_consecutive_lists(input_list, k):
+def gen_aux_windows(sfx: str | int) -> list[tuple[int, int, int]]:
     """
     Description:
-        Split a list into consecutive, non-overlapping sublists of length k.
+        Build k staggered window specs from suffix window length.
 
     Steps:
-        1) Slice input_list in steps of k.
-        2) Keep only full-length chunks.
+        1) Map suffix to k: {'_21d':1,'_126d':6,'_252d':12,'_1260d':60} or int(sfx).
+        2) For each offset in [0..k-1], compute the window start month and the
+           end of the last full k-month window that fits before the END_DATE
+           month index. Within an offset, month m belongs to
+           group_number = (m - start) // k, and the group's window ends at
+           start + (group_number + 1) * k - 1.
 
     Output:
-        List of k-length sublists.
+        List of k tuples (start, k, last_end), one per offset.
     """
-    return [
-        input_list[i : i + k]
-        for i in range(0, len(input_list), k)
-        if len(input_list[i : i + k]) == k
-    ]
-
-
-def build_groups(input_list, k):
-    """
-    Description:
-        Build k staggered groupings (offset windows) over a list.
-
-    Steps:
-        1) For each offset in [0..k-1], take consecutive k-sublists from input_list[offset:].
-        2) Aggregate into a list of group lists.
-
-    Output:
-        List of k lists, each containing k-length sublists.
-    """
-    return [gen_consecutive_lists(input_list[offset:], k) for offset in range(k)]
-
-
-def group_mapping_dfs(input_list, k):
-    """
-    Description:
-        Create mapping DataFrames linking aux_date to group_number, and group_number to new (max) aux_date.
-
-    Steps:
-        1) Build groups via build_groups(input_list, k).
-        2) For each group, create a DataFrame with aux_date arrays and group_number.
-        3) Return:
-        - group_map: exploded (aux_date, group_number)
-        - date_map : (group_number, aux_date=max group date)
-
-    Output:
-        List of dicts: {'group_map': LazyFrame, 'date_map': LazyFrame}.
-    """
-    groups = build_groups(input_list, k)
-    dfs = [
-        pl.DataFrame({"aux_date": group}).with_columns(
-            group_number=pl.cum_count("aux_date"), new_date=col("aux_date").list.max()
-        )
-        for group in groups
-    ]
-    return [
-        {
-            "group_map": df.explode("aux_date")
-            .select([col("aux_date").cast(pl.Int32), "group_number"])
-            .lazy(),
-            "date_map": df.select(["group_number", col("new_date").alias("aux_date")])
-            .unique()
-            .sort(["group_number"])
-            .lazy(),
-        }
-        for df in dfs
-    ]
+    parameter_mapping = {"_21d": 1, "_126d": 6, "_252d": 12, "_1260d": 60}
+    k = parameter_mapping[sfx] if sfx in parameter_mapping else int(sfx)
+    date_aux = END_DATE.month + END_DATE.year * 12
+    windows = []
+    for offset in range(k):
+        start = 23113 - k + offset
+        n_groups = (date_aux - start + 1) // k
+        windows.append((start, k, start + n_groups * k - 1))
+    return windows
 
 
 def base_data_filter_exp(stat):
@@ -8316,22 +10670,20 @@ def base_data_filter_exp(stat):
 
     Steps:
         1) Choose required non-null columns by stat.
-        2) For return-based stats, also require zero_obs < 10.
+        2) For return-based stats, require non-null ret_exc and zero_obs_gate_ok().
 
     Output:
         Polars expression usable in .filter().
     """
-    if stat == "zero_trades":
+    if stat in ("zero_trades", "turnover"):
         return col("tvol").is_not_null()
     elif stat == "dolvol":
         return col("dolvol_d").is_not_null()
-    elif stat == "turnover":
-        return col("tvol").is_not_null()
     elif stat == "mktcorr":
         # corr_data.parquet pre-filtered upstream in prepare_daily.
         return pl.lit(True)
     else:
-        return (col("ret_exc").is_not_null()) & (col("zero_obs") < 10)
+        return col("ret_exc").is_not_null() & zero_obs_gate_ok()
 
 
 def prepare_base_data(paths: DataPaths, stat):
@@ -8375,13 +10727,13 @@ def apply_group_filter(df, stat, min_obs):
 
     Steps:
         1) For 'dimsonbeta': require counts by (id_int,eom) and (id_int,group_number) and non-null lags.
-        2) For zero_trades/dolvol/others: count needed column within (id_int,group_number), require ≥ min_obs.
-        3) Pass-through for 'turnover' and 'mktcorr' (later filters inside function).
+        2) For dolvol/others: count needed column within (id_int,group_number), require ≥ min_obs.
+        3) Pass-through for 'turnover', 'mktcorr' and 'zero_trades' (later filters inside function).
 
     Output:
         Filtered LazyFrame for subsequent aggregation/regression.
     """
-    if stat == "turnover" or stat == "mktcorr":
+    if stat in ("turnover", "mktcorr", "zero_trades"):
         pass
     elif stat == "dimsonbeta":
         df = df.with_columns(
@@ -8394,31 +10746,31 @@ def apply_group_filter(df, stat, min_obs):
             & (col("mktrf_ld1").is_not_null())
         )
     else:
-        if stat == "zero_trades":
-            filter_var = "tvol"
-        elif stat == "dolvol":
-            filter_var = "dolvol_d"
-        else:
-            filter_var = "ret_exc"
+        filter_var = {"dolvol": "dolvol_d"}.get(stat, "ret_exc")
         df = df.with_columns(n=pl.count(filter_var).over(["id_int", "group_number"])).filter(
             col("n") >= min_obs
         )
     return df
 
 
-def process_map_chunks(base_data, mapping, stats, sfx, __min, incl=None, skip=None):
+def process_window(
+    base_data, window: tuple[int, int, int], stats, sfx, __min, incl=None, skip=None
+):
     """
     Description:
-        Execute a rolling computation for a mapping: join groups, filter, compute stat, remap to end date.
+        Execute a rolling computation for one staggered window offset:
+        assign groups arithmetically, filter, compute stat, stamp end date.
 
     Steps:
-        1) Join base_data with mapping['group_map'] on aux_date.
+        1) Filter base_data to [start, last_end] and assign
+           group_number = (aux_date - start) // k.
         2) Apply apply_group_filter(stat, __min).
         3) Run the appropriate function from `funcs` dict (res_mom with incl/skip).
-        4) Join mapping['date_map'] to replace group_number by new aux_date.
+        4) Replace group_number by the window end month:
+           aux_date = start + (group_number + 1) * k - 1.
 
     Output:
-        LazyFrame of per-(id_int, group_number) results with remapped aux_date.
+        LazyFrame of per-(id_int, aux_date) results.
     """
     funcs = {
         "rvol": rvol,
@@ -8441,8 +10793,11 @@ def process_map_chunks(base_data, mapping, stats, sfx, __min, incl=None, skip=No
         "res_mom": res_mom,
     }
 
-    df = base_data.join(mapping["group_map"], how="inner", on="aux_date").pipe(
-        apply_group_filter, stat=stats, min_obs=__min
+    start, k, last_end = window
+    df = (
+        base_data.filter(pl.col("aux_date").is_between(start, last_end))
+        .with_columns(group_number=(pl.col("aux_date") - start) // k)
+        .pipe(apply_group_filter, stat=stats, min_obs=__min)
     )
 
     if stats == "res_mom":
@@ -8450,9 +10805,9 @@ def process_map_chunks(base_data, mapping, stats, sfx, __min, incl=None, skip=No
     else:
         df = df.pipe(funcs[stats], sfx=sfx, __min=__min)
 
-    df = df.join(mapping["date_map"], how="left", on="group_number").drop("group_number")
-
-    return df
+    return df.with_columns(
+        aux_date=(start + (pl.col("group_number") + 1) * k - 1).cast(pl.Int64)
+    ).drop("group_number")
 
 
 def res_mom(df, sfx, __min, incl, skip):
@@ -8462,20 +10817,31 @@ def res_mom(df, sfx, __min, incl, skip):
 
     Steps:
         1) OLS: ret_exc ~ mktrf + hml + smb_ff (with intercept) → residuals per (id_int,group_number).
+           Residuals are null when raw ret is near-constant over the window or zero in at
+           least 90% of its months (_guard_constant with RET_MIN_STD), so the score is null too.
         2) Filter to windows inside (max_date - incl, max_date - skip].
-        3) Require at least __min obs; compute mean(res)/std(res).
+        3) Require at least __min obs; compute mean(res)/std(res). The score is null when
+           std(res) is at most RES_MOM_MIN_STD (_guard_constant): it would divide by almost
+           zero, so it is a wrong value set by how close the scored residuals happen to be.
 
     Output:
         LazyFrame with column f'resff3_{incl}_{skip}' per (id_int, group_number).
     """
 
-    res_exp = (
-        pl.col("ret_exc")
-        .least_squares.ols("mktrf", "hml", "smb_ff", add_intercept=True, mode="residuals")
-        .over(["id_int", "group_number"])
-    )
+    res_exp = _guard_constant(
+        "ret",
+        pl.col("ret_exc").least_squares.ols(
+            "mktrf", "hml", "smb_ff", add_intercept=True, mode="residuals"
+        ),
+        min_std=RET_MIN_STD,
+    ).over(["id_int", "group_number"])
     df = (
-        df.filter(col("hml").is_not_null() & col("smb_ff").is_not_null())
+        # Fix within-group row order before the OLS: base_data comes from a
+        # multithreaded DuckDB scan whose row order is nondeterministic, and the
+        # least-squares solve is float-order-sensitive, so an unsorted input
+        # yields byte-different residuals across runs.
+        df.sort(["id_int", "group_number", "aux_date"])
+        .filter(col("hml").is_not_null() & col("smb_ff").is_not_null())
         .with_columns(
             res=res_exp.alias("res"),
             max_date_gn=pl.max("aux_date").over("group_number"),
@@ -8487,33 +10853,59 @@ def res_mom(df, sfx, __min, incl, skip):
             & (col("n") >= __min)
         )
         .group_by(["id_int", "group_number"])
-        .agg((col("res").mean() / col("res").std()).fill_nan(None).alias(f"resff3_{incl}_{skip}"))
+        .agg(
+            _guard_constant(
+                "res",
+                pl.col("res").mean() / pl.col("res").std(),
+                min_std=RES_MOM_MIN_STD,
+                max_zero_frac=None,
+            )
+            .fill_nan(None)
+            .alias(f"resff3_{incl}_{skip}")
+        )
     )
     return df
 
 
-def gen_aux_maps(sfx):
+# Maximum fraction of exact-zero observations allowed in a rolling window before
+# a return-based statistic is nulled. Catches near-dead stocks (e.g. one trade
+# in 21 days ≈ 0.95 zeros) that the std floor (RET_MIN_STD) would miss.
+CONSTANT_MAX_ZERO_FRAC = 0.9
+
+
+def _guard_constant(
+    input_col: str,
+    stat_expr: pl.Expr,
+    *,
+    min_std: float | None = None,
+    max_zero_frac: float | None = CONSTANT_MAX_ZERO_FRAC,
+) -> pl.Expr:
     """
     Description:
-        Build date-group maps from suffix window length.
+        Null ``stat_expr`` when ``input_col`` is degenerate within a group_by group
+        or window.
 
     Steps:
-        1) Map suffix to k: {'_21d':1,'_126d':6,'_252d':12,'_1260d':60} or int(sfx).
-        2) Build aux_date range from start index to END_DATE month index.
-        3) Create grouped mappings via group_mapping_dfs(date_idx, k).
+        1) If min_std is set, require std(input_col) > min_std (near-constant → null),
+           ignoring NaN as min/max do; return statistics pass RET_MIN_STD. Otherwise require
+           min(input_col) != max(input_col) (perfectly constant → null).
+        2) If max_zero_frac is set, also require mean(input_col == 0) < max_zero_frac
+           so near-dead windows are nulled (window-level analogue of zero_obs /
+           zero_trades). Pass max_zero_frac=None for non-return columns (prices,
+           volumes) where a zero-fraction screen is not meaningful.
 
     Output:
-        List of {'group_map','date_map'} mappings.
+        Polars expression usable inside .agg() or with .over().
     """
-    parameter_mapping = {"_21d": 1, "_126d": 6, "_252d": 12, "_1260d": 60}
-    date_aux = END_DATE.month + END_DATE.year * 12
-    if sfx in parameter_mapping:
-        date_idx = list(range(23113 - parameter_mapping[sfx], date_aux + 1))
-        aux_maps = group_mapping_dfs(date_idx, parameter_mapping[sfx])
+    if min_std is None:
+        varying = pl.col(input_col).min() != pl.col(input_col).max()
     else:
-        date_idx = list(range(23113 - int(sfx), date_aux + 1))
-        aux_maps = group_mapping_dfs(date_idx, int(sfx))
-    return aux_maps
+        varying = pl.col(input_col).fill_nan(None).std() > min_std
+    if max_zero_frac is None:
+        ok = varying
+    else:
+        ok = varying & ((pl.col(input_col) == 0).mean() < max_zero_frac)
+    return pl.when(ok).then(stat_expr).otherwise(None)
 
 
 def rvol(df, sfx, __min):
@@ -8523,13 +10915,15 @@ def rvol(df, sfx, __min):
 
     Steps:
         1) Group by (id_int, group_number).
-        2) Compute std(ret_exc).
+        2) Compute std(ret_exc); null when raw ``ret`` is near-constant / near-dead.
 
     Output:
         LazyFrame with f'rvol{sfx}'.
     """
     df = df.group_by(["id_int", "group_number"]).agg(
-        col("ret_exc").cast(pl.Float64).std().alias(f"rvol{sfx}")
+        _guard_constant("ret", col("ret_exc").cast(pl.Float64).std(), min_std=RET_MIN_STD).alias(
+            f"rvol{sfx}"
+        )
     )
     return df
 
@@ -8541,15 +10935,18 @@ def rmax(df, sfx, __min):
 
     Steps:
         1) Group by (id_int,group_number).
-        2) Compute mean of top 5 returns and max return.
+        2) Compute mean of top 5 returns and max return; null when ``ret`` is
+           near-constant / near-dead.
 
     Output:
         LazyFrame with f'rmax5{sfx}' and f'rmax1{sfx}'.
     """
     df = df.group_by(["id_int", "group_number"]).agg(
         [
-            col("ret").top_k(5).mean().alias(f"rmax5{sfx}"),
-            col("ret").max().alias(f"rmax1{sfx}"),
+            _guard_constant("ret", col("ret").top_k(5).mean(), min_std=RET_MIN_STD).alias(
+                f"rmax5{sfx}"
+            ),
+            _guard_constant("ret", col("ret").max(), min_std=RET_MIN_STD).alias(f"rmax1{sfx}"),
         ]
     )
     return df
@@ -8562,13 +10959,16 @@ def skew(df, sfx, __min):
 
     Steps:
         1) Group by (id_int,group_number).
-        2) Compute unbiased skew(ret_exc).
+        2) Compute unbiased skew(ret_exc); null when raw ``ret`` is near-constant /
+           near-dead (does not rely on Polars emitting NaN).
 
     Output:
         LazyFrame with f'rskew{sfx}'.
     """
     df = df.group_by(["id_int", "group_number"]).agg(
-        col("ret_exc").skew(bias=False).alias(f"rskew{sfx}")
+        _guard_constant("ret", col("ret_exc").skew(bias=False), min_std=RET_MIN_STD).alias(
+            f"rskew{sfx}"
+        )
     )
     return df
 
@@ -8580,7 +10980,7 @@ def prc_to_high(df, sfx, __min):
 
     Steps:
         1) For each (id_int,group_number), compute last(prc_adj sorted by date)/max(prc_adj)
-           and count.
+           and count; null when prc_adj is constant.
         2) Keep groups with n ≥ __min.
 
     Output:
@@ -8595,9 +10995,11 @@ def prc_to_high(df, sfx, __min):
         df.group_by(["id_int", "group_number"])
         .agg(
             [
-                (col("prc_adj").sort_by("date").last() / col("prc_adj").max()).alias(
-                    f"prc_highprc{sfx}"
-                ),
+                _guard_constant(
+                    "prc_adj",
+                    col("prc_adj").sort_by("date").last() / col("prc_adj").max(),
+                    max_zero_frac=None,
+                ).alias(f"prc_highprc{sfx}"),
                 pl.count("prc_adj").alias("n"),
             ]
         )
@@ -8615,17 +11017,26 @@ def capm(df, sfx, __min):
     Steps:
         1) For each (id_int,group_number), compute beta = cov(ret_exc,mktrf)/var(mktrf).
         2) Compute residuals and their std as ivol_capm.
+        3) Null beta and ivol when raw ``ret`` is near-constant / near-dead.
 
     Output:
         LazyFrame with f'beta{sfx}' and f'ivol_capm{sfx}'.
     """
-    df = df.group_by(["id_int", "group_number"]).agg(
-        [
-            (pl.cov("ret_exc", "mktrf") / pl.var("mktrf")).alias(f"beta{sfx}"),
-            (col("ret_exc") - col("mktrf") * (pl.cov("ret_exc", "mktrf") / pl.var("mktrf")))
-            .std()
-            .alias(f"ivol_capm{sfx}"),
-        ]
+    # Fix within-group row order before the reductions: base_data comes from a
+    # multithreaded DuckDB scan whose row order is nondeterministic, and cov/var/
+    # std are float-order-sensitive, so an unsorted input yields byte-different
+    # betas across runs.
+    beta_expr = pl.cov("ret_exc", "mktrf") / pl.var("mktrf")
+    ivol_expr = (col("ret_exc") - col("mktrf") * beta_expr).std()
+    df = (
+        df.sort(["id_int", "group_number", "aux_date"])
+        .group_by(["id_int", "group_number"])
+        .agg(
+            [
+                _guard_constant("ret", beta_expr, min_std=RET_MIN_STD).alias(f"beta{sfx}"),
+                _guard_constant("ret", ivol_expr, min_std=RET_MIN_STD).alias(f"ivol_capm{sfx}"),
+            ]
+        )
     )
     return df
 
@@ -8636,8 +11047,11 @@ def ami(df, sfx, __min):
         Amihud illiquidity proxy using daily abs returns over dollar volume.
 
     Steps:
-        1) Define dolvol guard (None if zero).
-        2) Group by (id_int,group_number); compute mean(|ret|/dolvol * 1e6) and count.
+        1) Define dolvol guard (None if zero), so zero-volume days drop out of the
+           mean instead of nulling the window (SAS: a division by zero is a missing
+           value that mean() skips; market_chars.sas Amihud block).
+        2) Group by (id_int,group_number); compute mean(|ret|/dolvol * 1e6) and count;
+           null when raw ``ret`` is near-constant / near-dead (avoids ami=0 for dead stocks).
         3) Keep groups with n ≥ __min.
 
     Output:
@@ -8648,7 +11062,9 @@ def ami(df, sfx, __min):
         df.group_by(["id_int", "group_number"])
         .agg(
             [
-                (col("ret").abs() / aux_1 * 1e6).mean().alias(f"ami{sfx}"),
+                _guard_constant(
+                    "ret", (col("ret").abs() / aux_1 * 1e6).mean(), min_std=RET_MIN_STD
+                ).alias(f"ami{sfx}"),
                 pl.count("dolvol_d").alias("n"),
             ]
         )
@@ -8665,7 +11081,8 @@ def downbeta(df, sfx, __min):
 
     Steps:
         1) Filter mktrf < 0.
-        2) Group by (id_int,group_number); compute beta as cov/var; require n ≥ __min/2.
+        2) Group by (id_int,group_number); compute beta as cov/var; require n ≥ __min/2;
+           null when raw ``ret`` is near-constant / near-dead.
 
     Output:
         LazyFrame with f'betadown{sfx}'.
@@ -8675,7 +11092,9 @@ def downbeta(df, sfx, __min):
         .group_by(["id_int", "group_number"])
         .agg(
             [
-                (pl.cov("ret_exc", "mktrf") / pl.var("mktrf")).alias(f"betadown{sfx}"),
+                _guard_constant(
+                    "ret", pl.cov("ret_exc", "mktrf") / pl.var("mktrf"), min_std=RET_MIN_STD
+                ).alias(f"betadown{sfx}"),
                 pl.count("ret_exc").alias("n"),
             ]
         )
@@ -8698,7 +11117,10 @@ def mktrf_vol(df, sfx, __min):
         LazyFrame with f'__mktvol{sfx}'.
     """
     df = df.group_by(["id_int", "group_number"]).agg(
-        col("mktrf").cast(pl.Float64).std().alias(f"__mktvol{sfx}")
+        pl.when(col("mktrf").min() < col("mktrf").max())
+        .then(col("mktrf").cast(pl.Float64).std())
+        .otherwise(fl_none())
+        .alias(f"__mktvol{sfx}")
     )
     return df
 
@@ -8711,6 +11133,7 @@ def capm_ext(df, sfx, __min):
     Steps:
         1) Compute beta and alpha; residuals = ret_exc − (alpha + beta*mktrf).
         2) Aggregate per (id_int,group_number): std(res), skew(res), coskew = E[res*(mktrf−E mktrf)^2]/(sqrt(E[res^2])*sqrt(E[(mktrf−E)^2])).
+        3) Null all columns when raw ``ret`` is near-constant / near-dead.
 
     Output:
         LazyFrame with [f'beta_{sfx}', f'ivol_capm{sfx}', f'iskew_capm{sfx}', f'coskew{sfx}'].
@@ -8724,10 +11147,18 @@ def capm_ext(df, sfx, __min):
 
     df = df.group_by(["id_int", "group_number"]).agg(
         [
-            beta_col.cast(pl.Float64).alias(f"beta{sfx}"),
-            residual_col.std().alias(f"ivol_capm{sfx}"),
-            residual_col.skew(bias=False).alias(f"iskew_capm{sfx}"),
-            (exp_coskew1 / exp_coskew2).alias(f"coskew{sfx}"),
+            _guard_constant("ret", beta_col.cast(pl.Float64), min_std=RET_MIN_STD).alias(
+                f"beta{sfx}"
+            ),
+            _guard_constant("ret", residual_col.std(), min_std=RET_MIN_STD).alias(
+                f"ivol_capm{sfx}"
+            ),
+            _guard_constant("ret", residual_col.skew(bias=False), min_std=RET_MIN_STD).alias(
+                f"iskew_capm{sfx}"
+            ),
+            _guard_constant("ret", exp_coskew1 / exp_coskew2, min_std=RET_MIN_STD).alias(
+                f"coskew{sfx}"
+            ),
         ]
     )
     return df
@@ -8740,7 +11171,8 @@ def ff3(df, sfx, __min):
 
     Steps:
         1) OLS: ret_exc ~ mktrf + smb_ff + hml; require factors present.
-        2) Aggregate per (id_int,group_number): std(residuals, ddof=3), skew(residuals).
+        2) Aggregate per (id_int,group_number): std(residuals, ddof=3), skew(residuals);
+           null when raw ``ret`` is near-constant / near-dead.
 
     Output:
         LazyFrame with [f'ivol_ff3{sfx}', f'iskew_ff3{sfx}'].
@@ -8752,8 +11184,12 @@ def ff3(df, sfx, __min):
         df.filter(col("smb_ff").is_not_null() & col("hml").is_not_null())
         .group_by(["id_int", "group_number"])
         .agg(
-            res_exp.std(ddof=3).alias(f"ivol_ff3{sfx}"),
-            res_exp.skew(bias=False).alias(f"iskew_ff3{sfx}"),
+            _guard_constant("ret", res_exp.std(ddof=3), min_std=RET_MIN_STD).alias(
+                f"ivol_ff3{sfx}"
+            ),
+            _guard_constant("ret", res_exp.skew(bias=False), min_std=RET_MIN_STD).alias(
+                f"iskew_ff3{sfx}"
+            ),
         )
     )
     return df
@@ -8766,7 +11202,8 @@ def hxz4(df, sfx, __min):
 
     Steps:
         1) OLS: ret_exc ~ mktrf + smb_hxz + roe + inv; require all factors.
-        2) Aggregate per (id_int,group_number): std(residuals, ddof=4), skew(residuals).
+        2) Aggregate per (id_int,group_number): std(residuals, ddof=4), skew(residuals);
+           null when raw ``ret`` is near-constant / near-dead.
 
     Output:
         LazyFrame with [f'ivol_hxz4{sfx}', f'iskew_hxz4{sfx}'].
@@ -8780,8 +11217,12 @@ def hxz4(df, sfx, __min):
         )
         .group_by(["id_int", "group_number"])
         .agg(
-            res_exp.std(ddof=4).alias(f"ivol_hxz4{sfx}"),
-            res_exp.skew(bias=False).alias(f"iskew_hxz4{sfx}"),
+            _guard_constant("ret", res_exp.std(ddof=4), min_std=RET_MIN_STD).alias(
+                f"ivol_hxz4{sfx}"
+            ),
+            _guard_constant("ret", res_exp.skew(bias=False), min_std=RET_MIN_STD).alias(
+                f"iskew_hxz4{sfx}"
+            ),
         )
     )
     return df
@@ -8801,21 +11242,31 @@ def zero_trades(df, sfx, __min):
 
     Steps:
         1) For each (id_int,group_number): zero_trades = mean(tvol==0)*21;
-           turnover = mean(tvol/(shares*1e6)) for rows with shares>0.
-        2) Drop groups where zero_trades is null.
+           turnover = mean(tvol/(shares*1e6)) for rows with shares!=0. Each daily
+           turnover is truncated to a multiple of 1/DAILY_TURNOVER_FIXED_POINT_SCALE and
+           summed as Int128, so the sum is exact in any row order and equal daily
+           turnovers tie.
+        2) Keep groups with at least __min non-null tvol and non-null zero_trades.
         3) Rank turnover descending within group_number (method="average");
            composite = rank/count/100 + zero_trades.
 
     Output:
         LazyFrame with f'zero_trades{sfx}'.
     """
+    turnover = _turnover_d_expr()
     df = (
         df.group_by(["id_int", "group_number"])
         .agg(
             ((col("tvol") == 0).mean() * 21).alias("zero_trades"),
-            _turnover_d_expr().mean().alias("turnover"),
+            (
+                (turnover * DAILY_TURNOVER_FIXED_POINT_SCALE).cast(pl.Int128).sum().cast(pl.Float64)
+                / DAILY_TURNOVER_FIXED_POINT_SCALE
+            ).alias("turnover_sum"),
+            turnover.count().alias("turnover_n"),
+            pl.col("tvol").count().alias("n"),
         )
-        .filter(col("zero_trades").is_not_null())
+        .filter((pl.col("n") >= __min) & pl.col("zero_trades").is_not_null())
+        .with_columns(safe_div("turnover_sum", "turnover_n", "turnover"))
         .with_columns(
             (
                 (
@@ -8837,18 +11288,21 @@ def dolvol(df, sfx, __min):
 
     Steps:
         1) Group by (id_int,group_number); compute mean(dolvol_d).
-        2) Compute std/mean as variability (guard when mean==0).
+        2) Compute std/mean as variability; null when dolvol_d is constant
+           (avoids dolvol_var = 0.0 for non-trading stocks).
 
     Output:
         LazyFrame with [f'dolvol{sfx}', f'dolvol_var{sfx}'].
     """
+    var_expr = (
+        pl.when(col("dolvol_d").mean() != 0)
+        .then(col("dolvol_d").std() / col("dolvol_d").mean())
+        .otherwise(fl_none())
+    )
     df = df.group_by(["id_int", "group_number"]).agg(
         [
             col("dolvol_d").mean().alias(f"dolvol{sfx}"),
-            pl.when(col("dolvol_d").mean() != 0)
-            .then(col("dolvol_d").std() / col("dolvol_d").mean())
-            .otherwise(fl_none())
-            .alias(f"dolvol_var{sfx}"),
+            _guard_constant("dolvol_d", var_expr, max_zero_frac=None).alias(f"dolvol_var{sfx}"),
         ]
     )
     return df
@@ -8860,29 +11314,36 @@ def turnover(df, sfx, __min):
         Turnover level and variability within window.
 
     Steps:
-        1) Compute scalar mean and std of turnover_d = tvol/(shares*1e6) (guard shares>0)
-           and total row count n per (id_int,group_number) in one .agg call.
-        2) Derive variability ratio std/mean; require n ≥ __min.
+        1) Attach daily turnover_d = tvol/(shares*1e6) (guard shares>0).
+        2) Aggregate mean/std and total row count n per (id_int,group_number).
+        3) Derive variability ratio std/mean; null when turnover_d is constant;
+           require n ≥ __min.
 
     Output:
         LazyFrame with [f'turnover{sfx}', f'turnover_var{sfx}'].
     """
-    turnover_d = _turnover_d_expr()
     df = (
-        df.group_by(["id_int", "group_number"])
+        df.with_columns(turnover_d=_turnover_d_expr())
+        .group_by(["id_int", "group_number"])
         .agg(
-            turnover_d.mean().alias(f"turnover{sfx}"),
-            turnover_d.std().alias("turnover_std"),
+            col("turnover_d").mean().alias(f"turnover{sfx}"),
+            col("turnover_d").std().alias("turnover_std"),
+            col("turnover_d").min().alias("_tmin"),
+            col("turnover_d").max().alias("_tmax"),
             pl.len().alias("n"),
         )
         .with_columns(
-            pl.when(col(f"turnover{sfx}") != 0)
+            pl.when(
+                (col("_tmin") != col("_tmax"))
+                & col(f"turnover{sfx}").is_not_null()
+                & (col(f"turnover{sfx}") != 0)
+            )
             .then(col("turnover_std") / col(f"turnover{sfx}"))
             .otherwise(fl_none())
             .alias(f"turnover_var{sfx}"),
         )
         .filter(col("n") >= __min)
-        .drop(["turnover_std", "n"])
+        .drop(["turnover_std", "n", "_tmin", "_tmax"])
     )
     return df
 
@@ -8894,7 +11355,8 @@ def mktcorr(df, sfx, __min):
 
     Steps:
         1) Group by (id_int, group_number); count rows.
-        2) Require count >= __min; compute Pearson corr.
+        2) Require count >= __min; compute Pearson corr; null when raw ``ret`` is
+           near-constant / near-dead (RF-immune; avoids finite junk corr at _1260d).
 
     Output:
         LazyFrame with f'corr{sfx}'.
@@ -8903,7 +11365,9 @@ def mktcorr(df, sfx, __min):
         df.group_by(["id_int", "group_number"])
         .agg(
             pl.len().alias("n"),
-            pl.corr("ret_exc_3l", "mkt_exc_3l").alias(f"corr{sfx}"),
+            _guard_constant("ret", pl.corr("ret_exc_3l", "mkt_exc_3l"), min_std=RET_MIN_STD).alias(
+                f"corr{sfx}"
+            ),
         )
         .filter(col("n") >= __min)
         .drop("n")
@@ -8916,76 +11380,26 @@ def dimsonbeta(
     """
     Description:
         Dimson β = sum of slopes from OLS ret_exc ~ mktrf_{-1,0,+1} per
-        (id_int, group_number) via polars-ds `pds.lin_reg`.
+        (id_int, group_number) via polars-ds `pds.lin_reg`. Null when raw ``ret``
+        is near-constant / near-dead (_guard_constant with RET_MIN_STD).
     Output:
         LazyFrame with f'beta_dimson{sfx}'.
     """
     name = f"beta_dimson{sfx}"
-    beta_expr = pl.col("coeffs").list.head(3).list.sum()
+    coeffs = pds.lin_reg(
+        "mktrf_lg1",
+        "mktrf",
+        "mktrf_ld1",
+        target="ret_exc",
+        add_bias=True,
+        solver="cholesky",
+    )
     return (
         df.group_by(["id_int", "group_number"])
         .agg(
-            coeffs=pds.lin_reg(
-                "mktrf_lg1",
-                "mktrf",
-                "mktrf_ld1",
-                target="ret_exc",
-                add_bias=True,
-                solver="cholesky",
-            )
+            _guard_constant("ret", coeffs.list.head(3).list.sum(), min_std=RET_MIN_STD).alias(name)
         )
-        .select("id_int", "group_number", beta_expr.alias(name))
         .filter(pl.col(name).is_not_null() & pl.col(name).is_not_nan())
-    )
-
-
-def add_ecdf(
-    df: pl.DataFrame | pl.LazyFrame,
-    group_cols: list[str] | None = None,
-) -> pl.DataFrame | pl.LazyFrame:
-    """Attach an empirical-CDF ``cdf`` column per group.
-
-    Build the ECDF of ``var`` over the rows where ``bp_stock`` is true (the
-    breakpoint sample), then asof-join the CDF values back onto every row of
-    ``df`` within each group defined by ``group_cols``. Non-breakpoint rows
-    receive the CDF of the nearest breakpoint ``var`` ≤ their own; rows
-    below any breakpoint value receive ``0.0``.
-
-    Args:
-        df: Frame containing ``var`` and boolean ``bp_stock`` columns.
-        group_cols: Columns defining the ECDF groups. Defaults to ``["eom"]``.
-
-    Returns:
-        Same container type as ``df`` (eager → eager, lazy → lazy) with a
-        ``cdf`` column appended; original columns are preserved and rows
-        are sorted by ``group_cols + ["var"]``.
-    """
-    group_cols = ["eom"] if group_cols is None else list(group_cols)
-    sort_cols = group_cols + ["var"]
-
-    # ECDF on the breakpoint sample: cumulative share of distinct var values
-    # within each group, sorted by var so cum_sum runs in ascending order.
-    bp_ecdf = (
-        df.filter(pl.col("bp_stock"))
-        .group_by(sort_cols)
-        .agg(pl.len().alias("n_ref"))
-        .sort(sort_cols)
-        .select(
-            *group_cols,
-            "var",
-            (pl.col("n_ref").cum_sum() / pl.col("n_ref").sum()).over(group_cols).alias("cdf"),
-        )
-    )
-
-    # asof-join the ECDF onto every row; rows below any bp value get null,
-    # filled with 0.0 to match the convention expected downstream.
-    # Both sides are sorted within each `by` group; skip the sortedness check
-    # (Polars can't verify it with `by` and would warn at collect time,
-    # outside any catch_warnings context).
-    return (
-        df.sort(sort_cols)
-        .join_asof(bp_ecdf, on="var", by=group_cols, strategy="backward", check_sortedness=False)
-        .with_columns(pl.col("cdf").fill_null(0.0))
     )
 
 
@@ -9090,60 +11504,786 @@ def _build_industry_monthly_returns(
     )
 
 
-def _build_hml_lms(
+def _build_hml(
     pf_df: pl.DataFrame,
-    char_info: pl.DataFrame,
     n_pfs: int,
     date_col: str,
     include_signal: bool,
-) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Build HML (top minus bottom pf) and signed LMS factor returns.
+) -> pl.DataFrame:
+    """Build HML (top minus bottom pf) factor returns.
 
     Description:
-        Group `pf_df` by ``["excntry", "characteristic", date_col]``, compute
-        top-minus-bottom-portfolio diffs for return columns (and optionally
-        ``signal``), keep only groups containing both extreme portfolios, then
-        join `char_info` and re-sign each factor by ``direction``.
+        Join the top and bottom portfolios on
+        ``["excntry", "characteristic", date_col]`` and take top-minus-bottom diffs
+        for return columns (and optionally ``signal``). The inner join keeps only
+        groups containing both extreme portfolios, and one portfolio has no top minus
+        bottom, so it gives no rows.
     Output:
-        ``(hml, lms)`` tuple of DataFrames.
+        DataFrame sorted by ``["excntry", "characteristic", date_col]``. Raises if a group
+        has more than one row for an extreme portfolio.
     """
-    diff = lambda c: (  # noqa: E731
-        pl.col(c).filter(pl.col("pf") == n_pfs).first()
-        - pl.col(c).filter(pl.col("pf") == 1).first()
+    keys = ["excntry", "characteristic", date_col]
+    ret_cols = ["ret_ew", "ret_vw", "ret_vw_cap"]
+    signal_cols = ["signal"] if include_signal else []
+    extreme_pfs = pf_df.lazy().select(*keys, "pf", "n", *signal_cols, *ret_cols)
+    diff = lambda c: (pl.col(c) - pl.col(f"{c}_bottom")).alias(c)  # noqa: E731
+
+    return (
+        extreme_pfs.filter(pl.col("pf") == n_pfs)
+        .join(
+            extreme_pfs.filter(pl.col("pf") == 1, pl.lit(n_pfs > 1)),
+            on=keys,
+            how="inner",
+            suffix="_bottom",
+            nulls_equal=True,
+            validate="1:1",
+        )
+        .select(
+            *keys,
+            *[diff(c) for c in signal_cols],
+            (pl.col("n") + pl.col("n_bottom")).alias("n_stocks"),
+            pl.min_horizontal("n", "n_bottom").alias("n_stocks_min"),
+            *[diff(c) for c in ret_cols],
+        )
+        .sort(keys)
+        .collect()
     )
-    agg_exprs = [pl.col("pf").is_in([n_pfs, 1]).sum().alias("pfs")]
-    if include_signal:
-        agg_exprs.append(diff("signal").alias("signal"))
-    agg_exprs.extend(
-        [
-            (
-                pl.col("n").filter(pl.col("pf") == n_pfs).first()
-                + pl.col("n").filter(pl.col("pf") == 1).first()
-            ).alias("n_stocks"),
-            pl.col("n").filter(pl.col("pf").is_in([n_pfs, 1])).min().alias("n_stocks_min"),
-            diff("ret_ew").alias("ret_ew"),
-            diff("ret_vw").alias("ret_vw"),
-            diff("ret_vw_cap").alias("ret_vw_cap"),
+
+
+def load_themes(path: Path) -> pl.DataFrame:
+    """Read one themes version.
+
+    Description:
+        ``path`` is a v0 folder (``cluster_labels.csv`` and ``factor_directions.csv``),
+        a folder holding ``themes.csv``, or a themes file in the v1.0 format. In v0
+        each theme is its only subtheme and ``direction`` is the v0 direction. From
+        v1.0 on, ``direction`` is ``subtheme_sign * theme_sign * factor_sign``.
+    Steps:
+        1) Read the v0 files or the v1.0-format file.
+        2) Check that no name is blank, that every direction is -1 or 1, that each characteristic appears
+           once and that each subtheme belongs to one theme.
+    Output:
+        DataFrame with ``characteristic``, ``theme``, ``subtheme`` and ``direction``
+        (Int32). Raises ``ValueError`` naming the rows that fail a check.
+    """
+    if (path / "cluster_labels.csv").exists():
+        themes = (
+            pl.read_csv(path / "cluster_labels.csv")
+            .join(pl.read_csv(path / "factor_directions.csv"), on="characteristic", how="left")
+            .select("characteristic", theme="cluster", subtheme="cluster", direction="direction")
+        )
+    else:
+        file = path / "themes.csv" if path.is_dir() else path
+        themes = pl.read_csv(file)
+        signs = ["subtheme_sign", "theme_sign", "factor_sign"]
+        missing = sorted({"characteristic", "theme", "subtheme", *signs} - set(themes.columns))
+        if missing:
+            raise ValueError(f"{file}: missing columns {missing}")
+        themes = themes.select(
+            "characteristic",
+            "theme",
+            "subtheme",
+            direction=pl.col("subtheme_sign") * pl.col("theme_sign") * pl.col("factor_sign"),
+        )
+
+    names = ["characteristic", "theme", "subtheme"]
+    blank = (
+        themes.with_row_index("_row")
+        .filter(
+            pl.any_horizontal(pl.col(names).cast(pl.String).str.strip_chars().fill_null("") == "")
+        )["_row"]
+        .to_list()
+    )
+    if blank:
+        raise ValueError(f"{path}: blank names in rows {[i + 2 for i in blank]}")
+
+    bad_sign = themes.filter(~pl.col("direction").is_in([-1, 1]).fill_null(False))
+    repeated = themes.filter(pl.col("characteristic").is_duplicated())
+    split = themes.group_by("subtheme").agg(pl.col("theme").n_unique()).filter(pl.col("theme") > 1)
+    errors = [
+        f"{label}: {sorted(set(names))}"
+        for label, names in [
+            ("signs other than -1 and 1", bad_sign["characteristic"]),
+            ("characteristics listed more than once", repeated["characteristic"]),
+            ("subthemes under more than one theme", split["subtheme"]),
         ]
+        if len(names)
+    ]
+    if errors:
+        raise ValueError(f"{path}: " + "; ".join(errors))
+    return themes.with_columns(pl.col("direction").cast(pl.Int32))
+
+
+def theme_versions(themes_dir: Path) -> dict[str, Path]:
+    """Map each released themes version to its source.
+
+    Description:
+        The released versions are the current ``themes.csv``, named by its
+        ``version`` column, and each folder in ``superseded_themes/``, named by
+        the folder. A new version therefore needs no code change.
+    Output:
+        Dict from version name to a path that ``load_themes`` reads, with the
+        current version first. Raises
+        ``ValueError`` when a superseded folder has the current version's name.
+    """
+    current = themes_dir / "themes.csv"
+    versions = {
+        pl.read_csv(current, columns=["version"], schema_overrides={"version": pl.String})[
+            "version"
+        ][0]: current
+    }
+    for folder in sorted((themes_dir / "superseded_themes").iterdir()):
+        if folder.is_dir():
+            if folder.name in versions:
+                raise ValueError(
+                    f"superseded_themes/{folder.name} has the version name of themes.csv"
+                )
+            versions[folder.name] = folder
+    return versions
+
+
+def _sign_factors(factors: pl.DataFrame, themes: pl.DataFrame) -> pl.DataFrame:
+    """Sign the factors of a themes version: HML into LMS, or the unsigned CMP.
+
+    Description:
+        Keep the factors of the characteristics in ``themes`` and multiply their
+        return and signal columns (``ret_*`` and ``signal*``) by ``direction``, so
+        each factor buys the side its theme favours. For HML factors, the caller
+        checks that every characteristic has a factor (``_write_theme_versions`` in
+        ``portfolio.py``).
+    Steps:
+        1) Join ``direction`` to ``factors`` by characteristic, in ``factors``' row order.
+        2) Multiply the return and signal columns by ``direction``.
+    Output:
+        DataFrame with ``characteristic``, ``direction`` and the ``factors`` columns,
+        in ``factors``' row order.
+    """
+    resign = [c for c in factors.columns if c.startswith(("ret_", "signal"))]
+    return (
+        themes.select("characteristic", "direction")
+        .join(factors, on="characteristic", how="inner", maintain_order="right")
+        .with_columns(pl.col(resign) * pl.col("direction"))
     )
 
-    hml = (
-        pf_df.group_by(["excntry", "characteristic", date_col])
-        .agg(agg_exprs)
-        .filter(pl.col("pfs") == 2)
-        .drop("pfs")
-        .sort(["excntry", "characteristic", date_col])
+
+def _theme_returns(
+    lms: pl.DataFrame, themes: pl.DataFrame, date_col: str
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Average signed factors within subthemes, and subthemes within themes.
+
+    Description:
+        A subtheme's return is the mean return of its characteristics' factors in
+        a country and period. A theme's return is the mean of its subtheme
+        returns, so each subtheme counts equally however many characteristics it
+        has. Null returns are skipped by the means but counted in ``n_factors``.
+    Steps:
+        1) Join each factor to its theme and subtheme, and average by country,
+           subtheme and period.
+        2) Average the subtheme returns by country, theme and period.
+    Output:
+        ``(subthemes, themes)``: returns by ``excntry``, ``theme``, ``subtheme``
+        and ``date_col`` with ``n_factors``, and by ``excntry``, ``theme`` and
+        ``date_col`` with ``n_subthemes`` and ``n_factors``.
+    """
+    rets = ["ret_ew", "ret_vw", "ret_vw_cap"]
+    subthemes = (
+        lms.join(
+            themes.select("characteristic", "theme", "subtheme"),
+            on="characteristic",
+            maintain_order="left",
+        )
+        .group_by("excntry", "theme", "subtheme", date_col)
+        .agg(pl.len().alias("n_factors"), pl.col(rets).mean())
+        .sort("excntry", "theme", "subtheme", date_col)
+    )
+    theme_returns = (
+        subthemes.group_by("excntry", "theme", date_col)
+        .agg(pl.len().alias("n_subthemes"), pl.col("n_factors").sum(), pl.col(rets).mean())
+        .sort("excntry", "theme", date_col)
+    )
+    return subthemes, theme_returns
+
+
+def _period_tasks(periods: pl.Series) -> tuple[pl.Series, np.ndarray, np.ndarray]:
+    """Split a sorted period column into runs of periods for the threads of a kernel.
+
+    Description:
+        Each thread gets periods with a similar row count, since the number of stocks in
+        a period varies widely.
+    Output:
+        The distinct periods; each period's first row, then the row count; and each
+        task's first period, then the period count.
+    """
+    runs = periods.rle().struct.unnest()
+    period_starts = np.concatenate(([0], np.cumsum(runs["len"].to_numpy(), dtype=np.int64)))
+    task_starts = np.unique(
+        np.searchsorted(period_starts, np.linspace(0, periods.len(), get_num_threads() + 1))
+    )
+    return runs["value"].alias(periods.name), period_starts, task_starts.astype(np.int64)
+
+
+# Values per row in ``_sum_rows_kernel``. A fixed count lets the compiler vectorize the
+# innermost loop.
+_SUM_VALUES = 16
+
+
+@njit(parallel=True, cache=True, error_model="numpy")
+def _sum_rows_kernel(
+    task_starts: np.ndarray,
+    period_starts: np.ndarray,
+    stock_months: np.ndarray,
+    values: np.ndarray,
+    pf_by_row: np.ndarray,
+    n_chars: int,
+    n_bins: int,
+    out: np.ndarray,
+) -> None:
+    """Add each row's values to the totals of its period, characteristic and portfolio.
+
+    Description:
+        Threads take runs of periods, and rows within a period are added in the given
+        order, so the sums are the same for any number of threads. Bin 0 of each
+        characteristic collects its unassigned stocks, which spares the loop a branch.
+    Output:
+        Fills ``out``, flattened by period, characteristic, bin and value.
+    """
+    per_period = n_chars * n_bins * _SUM_VALUES
+    for task in prange(task_starts.size - 1):
+        for period in range(task_starts[task], task_starts[task + 1]):
+            totals = np.zeros(per_period)
+            for row in range(period_starts[period], period_starts[period + 1]):
+                pf_row = stock_months[row] * n_chars
+                value_row = row * _SUM_VALUES
+                for char in range(n_chars):
+                    # int(): with the uint8 portfolio the index stays uint8 and overflows
+                    # past 255 when the kernel runs as plain Python (NUMBA_DISABLE_JIT).
+                    at = (char * n_bins + int(pf_by_row[pf_row + char])) * _SUM_VALUES
+                    for k in range(_SUM_VALUES):
+                        totals[at + k] += values[value_row + k]
+            out[period * per_period : (period + 1) * per_period] = totals
+
+
+def _sum_by_portfolio(
+    rows: pl.DataFrame,
+    period: str,
+    value_cols: list[str],
+    pf_by_row: np.ndarray,
+    n_pfs: int,
+) -> tuple[pl.Series, np.ndarray]:
+    """Sum row values by period, characteristic and portfolio, for all characteristics at once.
+
+    Description:
+        Every characteristic sums the same values and differs only in which portfolio
+        holds each stock-month, so one pass over ``rows`` does the work of a filter and
+        group-by per characteristic. NaN stays in its own portfolio's sum.
+    Steps:
+        1) Split the periods among the threads. ``rows`` must be sorted by ``period``,
+           hold the stock-month number ``sm``, and have no nulls in ``value_cols``.
+        2) Pad to ``_SUM_VALUES`` columns, run the kernel and drop the unassigned bin.
+    Output:
+        The periods, and an array indexed by ``(period, characteristic, pf - 1, value)``
+        with values in the order of ``value_cols``.
+    """
+    if len(value_cols) > _SUM_VALUES:
+        raise ValueError(f"{len(value_cols)} value columns, at most {_SUM_VALUES} fit")
+    periods, period_starts, task_starts = _period_tasks(rows[period])
+    padding = [pl.lit(0.0).alias(f"_pad_{i}") for i in range(_SUM_VALUES - len(value_cols))]
+    n_chars = pf_by_row.shape[1]
+    out = np.zeros(periods.len() * n_chars * (n_pfs + 1) * _SUM_VALUES)
+    _sum_rows_kernel(
+        task_starts,
+        period_starts,
+        rows["sm"].to_numpy().astype(np.int64),
+        rows.select(*value_cols, *padding).to_numpy(order="c").ravel(),
+        pf_by_row.ravel(),
+        n_chars,
+        n_pfs + 1,
+        out,
+    )
+    totals = out.reshape(periods.len(), n_chars, n_pfs + 1, _SUM_VALUES)
+    return periods, totals[:, :, 1:, : len(value_cols)]
+
+
+def _month_totals(
+    data: pl.DataFrame, pf_by_row: np.ndarray, n_pfs: int
+) -> tuple[pl.Series, np.ndarray]:
+    """Sum each month's portfolios for all characteristics.
+
+    Description:
+        These totals give the monthly returns, and their stock counts and market caps
+        are the denominators of the following month's daily returns.
+    Output:
+        The months, and an array indexed by ``(month, characteristic, pf - 1, value)``
+        with values ``n``, return, return times ``me``, return times ``me_cap``, ``me``
+        and ``me_cap``.
+    """
+    value_cols = ["n", "ret", "ret_me", "ret_me_cap", "me", "me_cap"]
+    return _sum_by_portfolio(
+        data.select(
+            "sm",
+            "eom",
+            pl.lit(1.0).alias("n"),
+            pl.col("ret_exc_lead1m").alias("ret"),
+            (pl.col("ret_exc_lead1m") * pl.col("me")).alias("ret_me"),
+            (pl.col("ret_exc_lead1m") * pl.col("me_cap")).alias("ret_me_cap"),
+            "me",
+            "me_cap",
+        ),
+        "eom",
+        value_cols,
+        pf_by_row,
+        n_pfs,
     )
 
-    resign_cols = (
-        ["signal", "ret_ew", "ret_vw", "ret_vw_cap"]
-        if include_signal
-        else ["ret_ew", "ret_vw", "ret_vw_cap"]
+
+@njit(parallel=True, cache=True, error_model="numpy")
+def _portfolio_rows_kernel(
+    numerators: np.ndarray,
+    denominators: np.ndarray,
+    formation: np.ndarray,
+    char_order: np.ndarray,
+    n_tasks: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pick the portfolios with stocks and divide their sums, in parallel over characteristics.
+
+    Description:
+        ``numerators`` is indexed by ``(period, characteristic, pf - 1, value)`` with the
+        count and the three sums; ``denominators`` by ``(month, characteristic, pf - 1,
+        value)``, and ``formation`` gives each period's month. Rows come out by
+        characteristic in ``char_order``, then portfolio, then period. Each of ``n_tasks``
+        threads takes a block of adjacent characteristics and walks the periods in order,
+        so it reads neighbouring memory; each cell's rows go to that cell's own place in the
+        output, so the rows are the same for any number of threads.
+    Steps:
+        1) Count each characteristic's and portfolio's periods with a positive count.
+        2) Give each cell its first row, in ``char_order`` and portfolio order.
+        3) Write each period's indexes, count and the three sums divided by the
+           denominators at its cell's next row.
+    Output:
+        Per row: period, characteristic and ``pf - 1`` indexes, the count, and an array of
+        the three returns indexed by ``(return, row)``.
+    """
+    n_periods, n_chars, n_pfs = numerators.shape[0], numerators.shape[1], numerators.shape[2]
+    block = -(-n_chars // n_tasks)
+    counts = np.zeros((n_chars, n_pfs), dtype=np.int64)
+    for task in prange(n_tasks):
+        for period in range(n_periods):
+            for char in range(task * block, min(n_chars, (task + 1) * block)):
+                for pf in range(n_pfs):
+                    if numerators[period, char, pf, 0] > 0:
+                        counts[char, pf] += 1
+    next_row = np.empty((n_chars, n_pfs), dtype=np.int64)
+    n_rows = 0
+    for rank in range(n_chars):
+        for pf in range(n_pfs):
+            next_row[char_order[rank], pf] = n_rows
+            n_rows += counts[char_order[rank], pf]
+    period_i = np.empty(n_rows, dtype=np.int64)
+    char_i = np.empty(n_rows, dtype=np.int64)
+    pf_i = np.empty(n_rows, dtype=np.int64)
+    n = np.empty(n_rows, dtype=np.uint32)
+    returns = np.empty((3, n_rows))
+    for task in prange(n_tasks):
+        for period in range(n_periods):
+            month = formation[period]
+            for char in range(task * block, min(n_chars, (task + 1) * block)):
+                for pf in range(n_pfs):
+                    n_stocks = numerators[period, char, pf, 0]
+                    if n_stocks > 0:
+                        at = next_row[char, pf]
+                        period_i[at] = period
+                        char_i[at] = char
+                        pf_i[at] = pf
+                        n[at] = np.uint32(n_stocks)
+                        for k in range(3):
+                            returns[k, at] = (
+                                numerators[period, char, pf, k + 1]
+                                / denominators[month, char, pf, k]
+                            )
+                        next_row[char, pf] = at + 1
+    return period_i, char_i, pf_i, n, returns
+
+
+def _portfolio_rows(
+    periods: pl.Series,
+    numerators: np.ndarray,
+    denominators: np.ndarray,
+    formation: np.ndarray,
+    chars: list[str],
+    signals: np.ndarray | None = None,
+) -> pl.DataFrame:
+    """Turn portfolio sums into returns, one row per period, characteristic and portfolio.
+
+    Description:
+        ``numerators`` holds the count and the EW, VW and VW-cap sums by period,
+        characteristic and portfolio; ``denominators`` holds each month's stock count,
+        ``me`` and ``me_cap`` in the same layout, and ``formation`` gives the month that
+        weights each period. A portfolio with a count of zero has no row. Rows are sorted
+        by characteristic name, portfolio and period, so stacking countries in sorted
+        order needs no sort. The division is raw rather than ``safe_div``, since a zero
+        denominator gives NaN or infinity in the published series.
+    Output:
+        DataFrame with columns ``[pf, <period>, characteristic, n, ret_ew, ret_vw,
+        ret_vw_cap]``, and ``signal`` from ``signals`` (indexed like the sums) when given.
+    """
+    # The kernel does not check bounds, so check its indexes here.
+    if numerators.shape[1:3] != denominators.shape[1:3] or len(formation) != len(numerators):
+        raise ValueError("numerators, denominators and formation do not line up")
+    if len(formation) and not 0 <= formation.min() <= formation.max() < len(denominators):
+        raise ValueError("formation holds a month outside denominators")
+    char_order = np.argsort(np.array(chars), kind="stable")
+    period_i, char_i, pf_i, n, returns = _portfolio_rows_kernel(
+        numerators, denominators, formation, char_order, get_num_threads()
     )
-    lms = char_info.join(hml, on="characteristic", how="left").with_columns(
-        [(pl.col(c) * pl.col("direction")).alias(c) for c in resign_cols]
+    rows = pl.DataFrame(
+        {
+            "pf": pf_i + 1.0,
+            periods.name: periods.gather(period_i),
+            "characteristic": pl.Series(chars).gather(char_i),
+            "n": n,
+            "ret_ew": returns[0],
+            "ret_vw": returns[1],
+            "ret_vw_cap": returns[2],
+        }
     )
-    return hml, lms
+    if signals is not None:
+        rows = rows.with_columns(pl.Series("signal", signals[period_i, char_i, pf_i]))
+    return rows
+
+
+def _pf_returns(
+    months: pl.Series, month_totals: np.ndarray, medians: np.ndarray, chars: list[str]
+) -> pl.DataFrame:
+    """Build the monthly portfolio returns of all characteristics.
+
+    Output:
+        DataFrame with columns ``[pf, eom, characteristic, n, signal, ret_ew, ret_vw,
+        ret_vw_cap]``, with ``eom`` moved to the return month.
+    """
+    return (
+        _portfolio_rows(
+            months,
+            month_totals[:, :, :, :4],
+            month_totals[:, :, :, [0, 4, 5]],
+            np.arange(months.len()),
+            chars,
+            signals=medians,
+        )
+        .with_columns(pl.col("eom").dt.offset_by("1mo").dt.month_end().alias("eom"))
+        .select("pf", "eom", "characteristic", "n", "signal", "ret_ew", "ret_vw", "ret_vw_cap")
+    )
+
+
+# Size groups of the characteristics-managed portfolios: the first slot of each grouping in
+# ``_rank_rows_kernel`` and its labels. Every stock is in one group per grouping.
+_CMP_GROUPS = {
+    1: (0, ["all"]),
+    2: (1, ["big", "small"]),
+    5: (3, ["mega", "large", "small", "micro", "nano"]),
+}
+
+
+@njit(cache=True, error_model="numpy")
+def _sorted_median(vals: np.ndarray, order: np.ndarray, start: int, stop: int) -> float:
+    """Median of ``vals[order[start:stop]]``, which is sorted, using the arithmetic of Polars."""
+    middle = start + (stop - start) // 2
+    if (stop - start) % 2 == 1:
+        return vals[order[middle]]
+    low = vals[order[middle - 1]]
+    high = vals[order[middle]]
+    return low if low == high else 0.5 * (high - low) + low
+
+
+@njit(parallel=True, cache=True, error_model="numpy")
+def _rank_rows_kernel(
+    task_starts: np.ndarray,
+    month_starts: np.ndarray,
+    values: np.ndarray,
+    bp_stock: np.ndarray,
+    size_code: np.ndarray,
+    ret: np.ndarray,
+    n_chars: int,
+    n_pfs: int,
+    bp_min_n: int,
+    min_std: float,
+    pf_by_row: np.ndarray,
+    medians: np.ndarray,
+    cmp_totals: np.ndarray,
+) -> None:
+    """Sort each characteristic within each month and read the results off the sorted order.
+
+    Description:
+        Threads take runs of months. Each characteristic's stocks are walked from the
+        lowest value to the highest, one group of tied values at a time, which gives:
+
+        Portfolios: a stock's ECDF value is the share of the month's breakpoint stocks
+        at or below its value. Stocks at the month's lowest ECDF value get 1e-8, so they
+        are in portfolio 1. A month with under ``bp_min_n`` breakpoint stocks has none.
+
+        Medians: a portfolio's stocks sit next to each other in the sorted order.
+
+        Characteristics-managed portfolios: within a size group, tied stocks share their
+        average rank. The centered rank is the whole number ``2 * rank - (n + 1)``, which
+        is ``rank / (n + 1) - 0.5`` times ``2 * (n + 1)``. That factor cancels in the ratios
+        of ``_cmp_returns``, and whole numbers add without rounding error. A group needs
+        two stocks and a sample standard deviation above ``min_std``, or it would rank
+        rounding noise. It is built up over the sorted values, so it doesn't depend on row
+        order. Infinite values count as varying.
+    Output:
+        Fills ``pf_by_row``, flattened by row and characteristic; ``medians``, indexed by
+        ``(month, characteristic, pf - 1)``; and ``cmp_totals``, indexed by ``(month,
+        characteristic, group, value)``, with values stock count, sum of return times
+        centered rank, sum of characteristic times centered rank, and sum of absolute
+        centered ranks. Groups are all, big, small, then the five of ``size_grp``.
+    """
+    two_groups = np.array([1, 1, 2, 2, 2])
+    for task in prange(task_starts.size - 1):
+        first_month, stop_month = task_starts[task], task_starts[task + 1]
+        most_rows = np.diff(month_starts[first_month : stop_month + 1]).max()
+        vals = np.empty(most_rows)
+        rows = np.empty(most_rows, dtype=np.int64)
+        group_n = np.zeros(8, dtype=np.int64)
+        group_seen = np.zeros(8, dtype=np.int64)
+        tie_n = np.zeros(8, dtype=np.int64)
+        group_mean = np.zeros(8)
+        group_ss = np.zeros(8)
+        sums = np.zeros((8, 3))
+        for month in range(first_month, stop_month):
+            for char in range(n_chars):
+                n = 0
+                n_bp = 0
+                group_n[:] = 0
+                for row in range(month_starts[month], month_starts[month + 1]):
+                    value = values[row * n_chars + char]
+                    if value == value:
+                        vals[n] = value
+                        rows[n] = row
+                        n += 1
+                        n_bp += bp_stock[row]
+                        size = size_code[row]
+                        group_n[0] += 1
+                        group_n[two_groups[size]] += 1
+                        group_n[3 + size] += 1
+                if n == 0:
+                    continue
+                order = np.argsort(vals[:n])
+                seen_bp = 0
+                lowest_bp = -1
+                pf = 0
+                pf_start = 0
+                group_seen[:] = 0
+                group_mean[:] = 0.0
+                group_ss[:] = 0.0
+                sums[:] = 0.0
+                tie = 0
+                while tie < n:
+                    value = vals[order[tie]]
+                    tie_stop = tie + 1
+                    while tie_stop < n and vals[order[tie_stop]] == value:
+                        tie_stop += 1
+                    tie_n[:] = 0
+                    for i in range(tie, tie_stop):
+                        row = rows[order[i]]
+                        seen_bp += bp_stock[row]
+                        size = size_code[row]
+                        tie_n[0] += 1
+                        tie_n[two_groups[size]] += 1
+                        tie_n[3 + size] += 1
+                    tie_pf = 0
+                    if n_bp >= bp_min_n:
+                        if lowest_bp < 0:
+                            lowest_bp = seen_bp
+                        cdf = 0.00000001 if seen_bp == lowest_bp else seen_bp / n_bp
+                        tie_pf = int(min(max(np.ceil(cdf * n_pfs), 1.0), n_pfs))
+                        if tie_pf != pf:
+                            if pf > 0:
+                                medians[month, char, pf - 1] = _sorted_median(
+                                    vals, order, pf_start, tie
+                                )
+                            pf = tie_pf
+                            pf_start = tie
+                    for i in range(tie, tie_stop):
+                        row = rows[order[i]]
+                        size = size_code[row]
+                        pf_by_row[row * n_chars + char] = tie_pf
+                        for group in (0, two_groups[size], 3 + size):
+                            centered = 2 * group_seen[group] + tie_n[group] - group_n[group]
+                            sums[group, 0] += ret[row] * centered
+                            sums[group, 1] += value * centered
+                            sums[group, 2] += abs(centered)
+                    for group in range(8):
+                        if tie_n[group] > 0:
+                            group_seen[group] += tie_n[group]
+                            delta = value - group_mean[group]
+                            group_mean[group] += delta * (tie_n[group] / group_seen[group])
+                            group_ss[group] += tie_n[group] * delta * (value - group_mean[group])
+                    tie = tie_stop
+                if pf > 0:
+                    medians[month, char, pf - 1] = _sorted_median(vals, order, pf_start, n)
+                for group in range(8):
+                    if group_n[group] < 2:
+                        continue
+                    # An infinite value makes this NaN, which isn't <= min_std, so the group stays.
+                    if not np.sqrt(group_ss[group] / (group_n[group] - 1)) <= min_std:
+                        cmp_totals[month, char, group, 0] = group_n[group]
+                        cmp_totals[month, char, group, 1:] = sums[group]
+
+
+def _rank_by_month(
+    data: pl.DataFrame, chars: list[str], n_pfs: int, bp_min_n: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Form the portfolios, their medians and the CMP sums of all characteristics.
+
+    Description:
+        Portfolio assignment, medians and CMP ranks all follow from one sort of a
+        characteristic within a month, so they are computed together in ``_rank_rows_kernel``.
+        ``data`` must be sorted by ``eom``.
+    Output:
+        ``pf_by_row``, indexed by ``(row, characteristic)`` with 0 for no portfolio;
+        ``medians``, indexed by ``(month, characteristic, pf - 1)``; and ``cmp_totals``,
+        laid out as in ``_rank_rows_kernel``.
+    """
+    if n_pfs > np.iinfo(np.uint8).max:
+        raise ValueError(f"{n_pfs} portfolios, at most {np.iinfo(np.uint8).max} fit")
+    months, month_starts, task_starts = _period_tasks(data["eom"])
+    size_codes = {label: code for code, label in enumerate(_CMP_GROUPS[5][1])}
+    n_chars = len(chars)
+    pf_by_row = np.zeros(data.height * n_chars, dtype=np.uint8)
+    medians = np.full((months.len(), n_chars, n_pfs), np.nan)
+    cmp_totals = np.zeros((months.len(), n_chars, 8, 4))
+    _rank_rows_kernel(
+        task_starts,
+        month_starts,
+        data.select(pl.col(chars).cast(pl.Float64)).to_numpy(order="c").ravel(),
+        # Int64, not UInt8: as plain Python (NUMBA_DISABLE_JIT) NumPy keeps uint8
+        # arithmetic in uint8, so a count of breakpoint stocks would wrap past 255.
+        data["bp_stock"].fill_null(False).cast(pl.Int64).to_numpy(),
+        data["size_grp"].replace_strict(size_codes, return_dtype=pl.UInt8).to_numpy(),
+        data["ret_exc_lead1m"].to_numpy(),
+        n_chars,
+        n_pfs,
+        bp_min_n,
+        CMP_MIN_STD,
+        pf_by_row,
+        medians,
+        cmp_totals,
+    )
+    return pf_by_row.reshape(data.height, n_chars), medians, cmp_totals
+
+
+def _stock_days(data: pl.DataFrame, daily: pl.DataFrame, ret_cols: list[str]) -> pl.DataFrame:
+    """Join daily returns to their formation month and prepare the values to sum.
+
+    Steps:
+        1) Keep daily rows with at least one non-null return column.
+        2) Join to the stock-months of the preceding month, which carry the number ``sm``.
+        3) Sort by ``(date, sm)``, so sums add up in the same order on every run.
+        4) Per return column ``c``, compute the non-null flag ``n_{c}`` and the values
+           ``c``, ``vw_{c}`` = ``c * me`` and ``cap_{c}`` = ``c * me_cap``, with nulls as
+           0 so they add nothing to the sums.
+    Output:
+        DataFrame with ``sm``, ``date`` and the four columns per return column.
+    """
+    return (
+        daily.lazy()
+        .filter(pl.any_horizontal(pl.col(ret_cols).is_not_null()))
+        .join(
+            data.lazy().select("id", "eom", "sm", "me", "me_cap"),
+            left_on=["id", "eom_lag1"],
+            right_on=["id", "eom"],
+            how="inner",
+        )
+        .sort("date", "sm")
+        .select(
+            "sm",
+            "date",
+            *[
+                expr
+                for c in ret_cols
+                for expr in (
+                    pl.col(c).is_not_null().cast(pl.Float64).alias(f"n_{c}"),
+                    pl.col(c).fill_null(0.0),
+                    (pl.col(c) * pl.col("me")).fill_null(0.0).alias(f"vw_{c}"),
+                    (pl.col(c) * pl.col("me_cap")).fill_null(0.0).alias(f"cap_{c}"),
+                )
+            ],
+        )
+        .collect()
+    )
+
+
+def _pf_daily_returns(
+    stock_days: pl.DataFrame,
+    pf_by_row: np.ndarray,
+    months: pl.Series,
+    month_totals: np.ndarray,
+    chars: list[str],
+    ret_cols: list[str],
+    n_pfs: int,
+) -> dict[str, pl.DataFrame]:
+    """Build the daily portfolio returns of all characteristics, per return column.
+
+    Description:
+        Apply each stock's formation-month EW/VW/VW-cap weight within its portfolio to
+        the following month's daily returns. Weights are not renormalised when a stock
+        has no return on a date. A date where a return column has no values has no row
+        for that column.
+    Output:
+        One DataFrame per return column, with the columns of ``_portfolio_rows``.
+    """
+    dates, day_totals = _sum_by_portfolio(
+        stock_days,
+        "date",
+        [f"{prefix}{c}" for c in ret_cols for prefix in ("n_", "", "vw_", "cap_")],
+        pf_by_row,
+        n_pfs,
+    )
+    formation_month = np.searchsorted(
+        months.to_numpy(), dates.dt.month_start().dt.offset_by("-1d").to_numpy()
+    )
+    denominators = month_totals[:, :, :, [0, 4, 5]]
+    return {
+        c: _portfolio_rows(
+            dates, day_totals[:, :, :, 4 * i : 4 * i + 4], denominators, formation_month, chars
+        )
+        for i, c in enumerate(ret_cols)
+    }
+
+
+def _cmp_returns(
+    months: pl.Series, cmp_totals: np.ndarray, chars: list[str], n_groups: int, excntry: str
+) -> pl.DataFrame:
+    """Build a country's characteristics-managed portfolios for one size grouping.
+
+    Description:
+        Scale the return and characteristic sums of ``_rank_by_month`` by half the sum of
+        absolute centered ranks, so each side's weights sum to one. The division is raw
+        rather than ``safe_div``, since a group of infinite values gives NaN in the
+        published series.
+    Output:
+        DataFrame with columns ``[characteristic, size_grp, eom, n_stocks, ret_weighted,
+        signal_weighted, excntry]``, with ``eom`` moved to the return month.
+    """
+    first_slot, labels = _CMP_GROUPS[n_groups]
+    totals = cmp_totals[:, :, first_slot : first_slot + len(labels)]
+    month_i, char_i, group_i = np.nonzero(totals[:, :, :, 0] > 0)
+    sums = totals[month_i, char_i, group_i]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ret_weighted = sums[:, 1] / (sums[:, 3] / 2)
+        signal_weighted = sums[:, 2] / (sums[:, 3] / 2)
+    return pl.DataFrame(
+        {
+            "characteristic": pl.Series(chars).gather(char_i),
+            "size_grp": pl.Series(labels).gather(group_i),
+            "eom": months.gather(month_i),
+            "n_stocks": sums[:, 0].astype(np.uint32),
+            "ret_weighted": ret_weighted,
+            "signal_weighted": signal_weighted,
+        }
+    ).with_columns(
+        pl.col("eom").dt.offset_by("1mo").dt.month_end().alias("eom"),
+        pl.lit(excntry.upper()).alias("excntry"),
+    )
 
 
 # main portfolios function to create the portfolios
@@ -9158,16 +12298,21 @@ def portfolios(
     source=None,  # Use data from "CRSP", "Compustat" or both: ["CRSP", "COMPUSTAT"]. Default: both.
     wins_ret=True,  # Should Compustat returns be winsorized at the 0.1% and 99.9% of CRSP returns?
     cmp_key=False,  # Create characteristics managed size portfolios?
-    signals=False,  # Create portfolio signals?
-    signals_standardize=False,  # Map chars to [-0.5, +0.5]?,
-    signals_w="vw_cap",  # Weighting for signals: in c("ew", "vw", "vw_cap")
     daily_pf=False,  # Should daily return be estimated
     ind_pf=True,  # Should industry portfolio returns be estimated
     ret_cutoffs=None,  # Data frame for monthly winsorization. Neccesary when wins_ret=T
     ret_cutoffs_daily=None,  # Data frame for daily winsorization. Neccesary when wins_ret=T and daily_pf=T
+    daily_oi_cols: list[str]
+    | None = None,  # Extra daily return columns aggregated alongside ret_exc (not winsorized), at most 3
 ):
     if source is None:
         source = ["CRSP", "COMPUSTAT"]
+    daily_ret_cols = ["ret_exc", *(daily_oi_cols or [])]
+    # Each daily return column sums four values.
+    if daily_pf and 4 * len(daily_ret_cols) > _SUM_VALUES:
+        raise ValueError(
+            f"{len(daily_ret_cols)} daily return columns, at most {_SUM_VALUES // 4} fit"
+        )
     # characerteristics data
     file_path = paths.processed_dir / "characteristics" / f"{excntry}.parquet"
 
@@ -9178,7 +12323,7 @@ def portfolios(
             "eom",
             "source_crsp",
             "comp_exchg",
-            "crsp_exchcd",
+            "crsp_nyse",
             "size_grp",
             "ret_exc",
             "ret_exc_lead1m",
@@ -9194,13 +12339,20 @@ def portfolios(
     # polars push predicate/null filters into the parquet reader (skipping row
     # groups on real production files) and fuse the ~15 intermediate steps into
     # one pass instead of allocating ~15 intermediate DataFrames.
-    cast_exclude = {"id", "eom", "source_crsp", "size_grp", "excntry"}
+    cast_exclude = {
+        "id",
+        "eom",
+        "source_crsp",
+        "size_grp",
+        "excntry",
+        "crsp_nyse",
+    }
     cast_cols = [c for c in columns if c not in cast_exclude]
 
     if bps == "nyse":
         bp_stock_expr = (
-            ((pl.col("crsp_exchcd") == 1) & pl.col("comp_exchg").is_null())
-            | ((pl.col("comp_exchg") == 11) & pl.col("crsp_exchcd").is_null())
+            ((pl.col("crsp_nyse") == 1) & pl.col("comp_exchg").is_null())
+            | ((pl.col("comp_exchg") == 11) & (pl.col("crsp_nyse") != 1))
         ).alias("bp_stock")
     else:  # "non_mc"
         bp_stock_expr = pl.col("size_grp").is_in(["mega", "large", "small"]).alias("bp_stock")
@@ -9212,6 +12364,9 @@ def portfolios(
         .with_columns(pl.min_horizontal(pl.col("me"), pl.col("nyse_p80")).alias("me_cap"))
         .drop("nyse_p80")
         .with_columns([pl.col(c).cast(pl.Float64) for c in cast_cols])
+        # NaN counts as missing: Polars ranks and sorts it above every number,
+        # so it would land in the top portfolio.
+        .with_columns(pl.col(chars).fill_nan(None))
         .filter(
             (pl.col("size_grp").is_not_null())
             & (pl.col("me").is_not_null())
@@ -9234,9 +12389,9 @@ def portfolios(
     if daily_pf:
         daily_lazy = (
             pl.scan_parquet(daily_file_path)
-            .select(["id", "date", "ret_exc"])
+            .select(["id", "date", *daily_ret_cols])
             .with_columns((pl.col("date").dt.month_start().dt.offset_by("-1d")).alias("eom_lag1"))
-            .with_columns(pl.col("ret_exc").cast(pl.Float64))
+            .with_columns(pl.col(daily_ret_cols).cast(pl.Float64))
         )
     else:
         daily_lazy = None
@@ -9262,7 +12417,8 @@ def portfolios(
             .drop(["source_crsp", "p001", "p999"])
         )
 
-        # Daily winsorization
+        # Daily winsorization (only for standard ret_exc; O/I component
+        # returns are not excess returns and use different distributions).
         if daily_pf:
             daily_lazy = (
                 daily_lazy.with_columns(pl.col("date").dt.month_end().alias("eom"))
@@ -9284,31 +12440,13 @@ def portfolios(
                 .drop(["p001", "p999", "eom"])
             )
 
-    # Collect the lazy chain once — the single fused read + preprocess pass.
-    data = data_lazy.collect()
+    # Collect the lazy chain once — the single fused read + preprocess pass. Stock-months are
+    # numbered in (month, id) order: the kernels read each month's rows side by side, and the
+    # numbering does not depend on the scan's row order, so sums add up the same way every run.
+    data = data_lazy.collect().sort("eom", "id").with_row_index("sm")
 
     # Collect daily lazy frame if present (needed for industry returns and per-char daily).
     daily = daily_lazy.collect() if daily_lazy is not None else None
-
-    # standardizing signals
-    if signals_standardize and signals:
-        data = (
-            data
-            # Ranking within groups defined by 'eom'
-            .with_columns(
-                [
-                    (pl.col(char).rank(method="min").over("eom").cast(pl.Int64)).alias(char)
-                    for char in chars
-                ]
-            )
-            # normalizing ranks
-            .with_columns(
-                [
-                    (((pl.col(char) / pl.col(char).max()) - pl.lit(0.5)).over("eom")).alias(char)
-                    for char in chars
-                ]
-            )
-        )
 
     if ind_pf:
         ind_gics = _build_industry_monthly_returns(
@@ -9348,224 +12486,28 @@ def portfolios(
                     excntry,
                 )
 
-    # Creating portfolios for all the characteristics.
-    #
-    # Each characteristic builds a per-char lazy pipeline (ECDF -> pf
-    # assignment -> monthly/daily aggregation).  The pipelines accumulate in
-    # ``pf_returns_lazys`` / ``pf_daily_lazys`` and are batch-collected via
-    # ``pl.collect_all`` so polars can execute them concurrently on its thread
-    # pool.  The signals=True branch is the exception: it needs the
-    # intermediate ``sub`` frame alive after each collect to compute
-    # pf_signals, so it collects eagerly per-char.
-    pf_returns_lazys: list[pl.LazyFrame] = []
-    pf_daily_lazys: list[pl.LazyFrame] = []
-    char_pfs: list[dict] = []  # populated only when signals=True
-
-    # Single shared LazyFrame node for the preprocessed data. All per-char
-    # pipelines branch off this node, enabling polars' common-subplan
-    # elimination (CSE) in collect_all to avoid redundant scans.
-    data_lazy = data.lazy()
-
-    for x in chars:
-        # Alias current char into a 'var' column on the per-char subset.
-        # Operate on `sub` only -- `data` is not mutated.
-        if not signals:
-            sub = (
-                data_lazy.with_columns(pl.col(x).cast(pl.Float64).alias("var"))
-                .filter(pl.col("var").is_not_null())
-                .select(
-                    [
-                        "id",
-                        "eom",
-                        "var",
-                        "size_grp",
-                        "ret_exc_lead1m",
-                        "me",
-                        "me_cap",
-                        "bp_stock",
-                    ]
-                )
-            )
-        else:
-            sub = data_lazy.with_columns(pl.col(x).cast(pl.Float64).alias("var")).filter(
-                pl.col("var").is_not_null()
-            )
-
-        sub = sub.with_columns(bp_n=pl.sum("bp_stock").over("eom")).filter(
-            pl.col("bp_n") >= bp_min_n
-        )
-
-        # Skip chars with no data after the bp_n filter.  For the
-        # collect_all path we cannot cheaply check emptiness without an
-        # eager collect, so we optimistically build the lazy pipeline and
-        # drop empty results after the batch collect.  For signals=True
-        # we still need the eager gate because the pf_signals block
-        # requires intermediate access to ``sub``.
-        if signals and sub.limit(1).collect().height == 0:
-            continue
-
-        sub = (
-            add_ecdf(sub)
-            .with_columns(
-                pl.when(pl.col("cdf") == pl.col("cdf").min().over("eom"))
-                .then(0.00000001)
-                .otherwise(pl.col("cdf"))
-                .alias("cdf")
-            )
-            .with_columns(
-                (pl.col("cdf") * pfs).ceil().clip(lower_bound=1, upper_bound=pfs).alias("pf")
-            )
-        )
-
-        # Monthly pf_returns lazy frame for this char.
-        pf_returns_x = (
-            sub.group_by(["pf", "eom"])
-            .agg(
-                [
-                    pl.lit(x).alias("characteristic"),
-                    pl.len().alias("n"),
-                    pl.median("var").alias("signal"),
-                    pl.mean("ret_exc_lead1m").alias("ret_ew"),
-                    ((pl.col("ret_exc_lead1m") * pl.col("me")).sum() / pl.col("me").sum()).alias(
-                        "ret_vw"
-                    ),
-                    (
-                        (pl.col("ret_exc_lead1m") * pl.col("me_cap")).sum() / pl.col("me_cap").sum()
-                    ).alias("ret_vw_cap"),
-                ]
-            )
-            .with_columns(pl.col("eom").dt.offset_by("1mo").dt.month_end().alias("eom"))
-        )
-
-        if signals:
-            # Eager path: collect immediately, then compute pf_signals.
-            op: dict = {}
-            op["pf_returns"] = pf_returns_x.collect()
-
-            if signals_w == "ew":
-                w_expr = (1 / pl.col("eom").len()).over(["pf", "eom"])
-            elif signals_w == "vw":
-                w_expr = (pl.col("me") / pl.col("me").sum()).over(["pf", "eom"])
-            elif signals_w == "vw_cap":
-                w_expr = (pl.col("me_cap") / pl.col("me_cap").sum()).over(["pf", "eom"])
-
-            sub = sub.with_columns(w_expr.alias("w"))
-
-            # Aggregate to one row per (pf, eom): weighted sum of the current
-            # characteristic ``x`` (treating null var values as 0).
-            pf_signals = (
-                sub.group_by(["pf", "eom"])
-                .agg(
-                    (pl.col("w") * pl.col("var").fill_null(0)).sum().alias("signal"),
-                )
-                .with_columns(
-                    pl.lit(x).alias("characteristic"),
-                    pl.col("eom").dt.offset_by("1mo").dt.month_end().alias("eom"),
-                )
-            )
-            op["signals"] = pf_signals.collect()
-
-            if daily_pf:
-                weights = (
-                    sub.group_by(["eom", "pf"])
-                    .agg(
-                        [
-                            pl.col("id"),
-                            (1 / pl.len()).alias("w_ew"),
-                            (pl.col("me") / pl.col("me").sum()).alias("w_vw"),
-                            (pl.col("me_cap") / pl.col("me_cap").sum()).alias("w_vw_cap"),
-                        ]
-                    )
-                    .explode("id", "w_vw", "w_vw_cap")
-                )
-                daily_sub = weights.join(
-                    daily.lazy(),
-                    left_on=["id", "eom"],
-                    right_on=["id", "eom_lag1"],
-                    how="left",
-                ).filter((pl.col("pf").is_not_null()) & (pl.col("ret_exc").is_not_null()))
-                pf_daily_x = daily_sub.group_by(["pf", "date"]).agg(
-                    [
-                        pl.lit(x).alias("characteristic"),
-                        pl.len().alias("n"),
-                        ((pl.col("w_ew") * pl.col("ret_exc")).sum()).alias("ret_ew"),
-                        ((pl.col("w_vw") * pl.col("ret_exc")).sum()).alias("ret_vw"),
-                        ((pl.col("w_vw_cap") * pl.col("ret_exc")).sum()).alias("ret_vw_cap"),
-                    ]
-                )
-                op["pf_daily"] = pf_daily_x.collect()
-
-            char_pfs.append(op)
-        else:
-            # Lazy path: accumulate LazyFrames for batch collect_all.
-            pf_returns_lazys.append(pf_returns_x)
-
-            if daily_pf:
-                weights = (
-                    sub.group_by(["eom", "pf"])
-                    .agg(
-                        [
-                            pl.col("id"),
-                            (1 / pl.len()).alias("w_ew"),
-                            (pl.col("me") / pl.col("me").sum()).alias("w_vw"),
-                            (pl.col("me_cap") / pl.col("me_cap").sum()).alias("w_vw_cap"),
-                        ]
-                    )
-                    .explode("id", "w_vw", "w_vw_cap")
-                )
-                daily_sub = weights.join(
-                    daily.lazy(),
-                    left_on=["id", "eom"],
-                    right_on=["id", "eom_lag1"],
-                    how="left",
-                ).filter((pl.col("pf").is_not_null()) & (pl.col("ret_exc").is_not_null()))
-                pf_daily_x = daily_sub.group_by(["pf", "date"]).agg(
-                    [
-                        pl.lit(x).alias("characteristic"),
-                        pl.len().alias("n"),
-                        ((pl.col("w_ew") * pl.col("ret_exc")).sum()).alias("ret_ew"),
-                        ((pl.col("w_vw") * pl.col("ret_exc")).sum()).alias("ret_vw"),
-                        ((pl.col("w_vw_cap") * pl.col("ret_exc")).sum()).alias("ret_vw_cap"),
-                    ]
-                )
-                pf_daily_lazys.append(pf_daily_x)
-
-    # Batch-collect per-char lazy pipelines in chunks to bound peak memory
-    # (see COLLECT_CHUNK_SIZE in config.py).
-    pf_returns_df: pl.DataFrame | None = None
-    pf_daily_df: pl.DataFrame | None = None
-
-    if signals and char_pfs:
-        pf_returns_df = pl.concat([op["pf_returns"] for op in char_pfs])
-        if daily_pf:
-            pf_daily_df = pl.concat([op["pf_daily"] for op in char_pfs])
-    elif pf_returns_lazys:
-        ret_dfs: list[pl.DataFrame] = []
-        daily_dfs: list[pl.DataFrame] = []
-        n_chars = len(pf_returns_lazys)
-        n_chunks = (n_chars + COLLECT_CHUNK_SIZE - 1) // COLLECT_CHUNK_SIZE
-        for chunk_idx, start in enumerate(range(0, n_chars, COLLECT_CHUNK_SIZE)):
-            end = min(start + COLLECT_CHUNK_SIZE, n_chars)
-            print(
-                f"   Chars {start + 1}-{end} of {n_chars} (chunk {chunk_idx + 1}/{n_chunks})",
-                flush=True,
-            )
-            chunk_ret = pf_returns_lazys[start:end]
-            chunk_daily = pf_daily_lazys[start:end] if daily_pf else []
-            collected = pl.collect_all(chunk_ret + chunk_daily)
-            n_ret_chunk = len(chunk_ret)
-            ret_dfs.extend(df for df in collected[:n_ret_chunk] if df.height > 0)
-            if daily_pf:
-                daily_dfs.extend(df for df in collected[n_ret_chunk:] if df.height > 0)
-        pf_returns_df = pl.concat(ret_dfs) if ret_dfs else None
-        if daily_pf:
-            pf_daily_df = pl.concat(daily_dfs) if daily_dfs else None
-
+    # One sort per month and characteristic forms the portfolios of all characteristics. Their
+    # monthly and daily returns then come from one pass over the rows.
+    pf_by_row, medians, cmp_totals = _rank_by_month(data, chars, pfs, bp_min_n)
+    data = data.drop(chars)
     output = {}
-    if pf_returns_df is not None:
-        output["pf_returns"] = pf_returns_df
-    if daily_pf and pf_daily_df is not None:
-        output["pf_daily"] = pf_daily_df
+    months, month_totals = _month_totals(data, pf_by_row, pfs)
+    pf_returns = _pf_returns(months, month_totals, medians, chars)
+    if pf_returns.height > 0:
+        output["pf_returns"] = pf_returns
+    if daily_pf:
+        # One long frame per return column: ret_exc -> "pf_daily", each
+        # O/I column c -> "pf_daily_{c}". Empty legs are left out.
+        stock_days = _stock_days(data, daily, daily_ret_cols)
+        del data, daily
+        legs = _pf_daily_returns(
+            stock_days, pf_by_row, months, month_totals, chars, daily_ret_cols, pfs
+        )
+        for c, leg in legs.items():
+            if leg.height > 0:
+                output["pf_daily" if c == "ret_exc" else f"pf_daily_{c}"] = leg
+        del stock_days
+
     # Handle industry portfolio returns if ind_pf is true
     if ind_pf:
         output["gics_returns"] = ind_gics
@@ -9576,55 +12518,13 @@ def portfolios(
             if excntry.lower() == "usa":
                 output["ff49_daily"] = ind_ff49_daily
 
-    # Add excntry to pf_returns and pf_daily, and aggregate signals
-    if len(output) > 0:
-        if "pf_returns" in output and output["pf_returns"].height > 0:
-            output["pf_returns"] = output["pf_returns"].with_columns(
-                pl.lit(excntry).str.to_uppercase().alias("excntry")
-            )
-            if daily_pf and "pf_daily" in output:
-                output["pf_daily"] = output["pf_daily"].with_columns(
-                    pl.lit(excntry).str.to_uppercase().alias("excntry")
-                )
-            if signals and char_pfs:
-                output["signals"] = pl.concat([op["signals"] for op in char_pfs]).with_columns(
-                    pl.lit(excntry).str.to_uppercase().alias("excntry")
-                )
+    # Add excntry to pf_returns and pf_daily
+    for key in [k for k in output if k == "pf_returns" or k.startswith("pf_daily")]:
+        output[key] = output[key].with_columns(pl.lit(excntry).str.to_uppercase().alias("excntry"))
 
     if cmp_key:
-        # Vectorized over all characteristics: unpivot to long form, then compute
-        # ranks/weights/aggregates in a single lazy pipeline.
-        grp = ["characteristic", "size_grp", "eom"]
-        n_grp = pl.len().over(grp)
-        p_rank = pl.col("var").rank("average").over(grp) / (n_grp + 1)
-        p_rank_dev = p_rank - p_rank.mean().over(grp)
-        weight = p_rank_dev / (p_rank_dev.abs().sum().over(grp) / 2)
-
-        output["cmp"] = (
-            data.lazy()
-            .unpivot(
-                on=chars,
-                index=["eom", "size_grp", "ret_exc_lead1m"],
-                variable_name="characteristic",
-                value_name="var",
-            )
-            .filter(pl.col("var").is_not_null())
-            .with_columns(weight.alias("weight"))
-            .group_by(grp)
-            .agg(
-                pl.len().alias("n_stocks"),
-                (pl.col("ret_exc_lead1m") * pl.col("weight")).sum().alias("ret_weighted"),
-                (pl.col("var") * pl.col("weight")).sum().alias("signal_weighted"),
-                pl.col("var").std().alias("sd_var"),
-            )
-            .filter(pl.col("sd_var") != 0)
-            .drop("sd_var")
-            .with_columns(
-                pl.col("eom").dt.offset_by("1mo").dt.month_end().alias("eom"),
-                pl.lit(excntry.upper()).alias("excntry"),
-            )
-            .collect()
-        )
+        for n_groups in CMP_SIZE_GROUPS:
+            output[f"cmp_{n_groups}"] = _cmp_returns(months, cmp_totals, chars, n_groups, excntry)
 
     return output
 
@@ -9744,12 +12644,13 @@ def _build_regional_loop(
 def _stack_outputs(
     portfolio_data: dict,
     key: str,
-    sort_cols: list[str],
+    sort_cols: list[str] | None,
     select_cols: list[str] | None = None,
 ) -> pl.DataFrame | None:
     """Concatenate per-country sub-results under `key`, sort, optionally project.
 
-    Returns None when no country produced this key.
+    ``sort_cols=None`` keeps the concatenation order, for pieces that already come sorted
+    from countries in sorted order. Returns None when no country produced this key.
     """
     pieces = [d[key] for d in portfolio_data.values() if d and key in d]
     if not pieces:
@@ -9757,7 +12658,7 @@ def _stack_outputs(
     out = pl.concat(pieces)
     if select_cols is not None:
         out = out.select(select_cols)
-    return out.sort(sort_cols)
+    return out if sort_cols is None else out.sort(sort_cols)
 
 
 def _write_filtered(
@@ -9783,11 +12684,18 @@ def _write_split_by_key(
         Apply the `date_col <= end_date` filter, then for each unique key value
         that is neither None nor the empty string, write the matching rows to
         ``{folder_path}/{key}.parquet``. Numeric/boolean keys (including 0 and
-        False) are kept; only None and "" are skipped.
+        False) are kept; only None and "" are skipped. A key with no rows up to
+        ``end_date`` gets an empty file. The files are written together, in one
+        ``collect_all`` of lazy sinks.
     """
     folder_path.mkdir(parents=True, exist_ok=True)
-    for key in df[key_col].unique():
-        if key is None or key == "":
-            continue
-        filtered = df.filter((pl.col(date_col) <= end_date) & (pl.col(key_col) == key))
-        write_dataframe(filtered, folder_path / f"{key}.parquet")
+    rows = df.lazy().filter(pl.col(date_col) <= end_date)
+    pl.collect_all(
+        [
+            rows.filter(pl.col(key_col) == key).sink_parquet(
+                folder_path / f"{key}.parquet", lazy=True
+            )
+            for key in df[key_col].unique()
+            if key is not None and key != ""
+        ]
+    )

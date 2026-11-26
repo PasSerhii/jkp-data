@@ -2234,6 +2234,7 @@ vertical-align: -.125em;
 <li><strong>characteristics/</strong>
 <ul>
 <li><code>world_data.parquet</code> contains the monthly stock file with stock-level characteristics, filtered by the standard screens: <code>primary_sec == 1</code> (primary security flag), <code>common == 1</code> (common stock flag), <code>obs_main == 1</code> (main observation flag), <code>exch_main == 1</code> (main exchange flag).</li>
+<li>CRSP-sourced rows carry native CIZ exchange descriptors <code>primaryexch</code> and <code>conditionaltype</code> (replacing legacy <code>crsp_shrcd</code> / <code>crsp_exchcd</code> passthrough columns). NYSE breakpoint logic uses <code>primaryexch == &quot;N&quot;</code> and <code>conditionaltype == &quot;RW&quot;</code> on CRSP rows; Compustat NYSE rows still use <code>comp_exchg == 11</code>.</li>
 <li>Partitions of <code>world_data.parquet</code> by country (e.g., <code>GBR.parquet</code>, <code>USA.parquet</code>). Files are named using <a href="https://www.nationsonline.org/oneworld/country_code_list.htm">ISO Alpha-3 country codes</a>.</li>
 </ul></li>
 <li><strong>other_output/</strong>
@@ -2271,6 +2272,8 @@ vertical-align: -.125em;
 <li><strong>Numerical precision:</strong> Differences in floating-point handling between SAS and Python can alter inequality evaluations and calculated values.</li>
 <li><strong>Data revisions:</strong> Underlying data may have changed.</li>
 <li><strong>Algorithmic adjustments:</strong> Differences due to updates in <code>standardized_accounting_data</code> for improved duplicate handling.</li>
+<li><strong>Company header:</strong> When a <code>gvkey</code> appears in both the North America and the Global company header, Python uses the Global header’s primary-security codes (<code>prirow</code>, <code>priusa</code>, <code>prican</code>), as it does for accounting data. The SAS code used the North America header. On current data the two headers agree for every such <code>gvkey</code> (2,960), so no value changes.</li>
+<li><strong>Duplicate security-dates:</strong> If a Compustat security-date (<code>gvkey</code>, <code>iid</code>, date) appears more than once, for example in both the North America and the Global file with different values, Python keeps one observation: the one with a valid price (local price and currency present, <code>prcstd</code> in 3, 4 or 10), then the highest <code>prcstd</code>, then a main exchange, then the highest dollar volume, with any remaining tie broken by a fixed order of the other columns. The SAS code also kept one observation, but the first in its processing order (<code>proc sort nodupkey</code>), and summed monthly volume and dividends before removing duplicates. On current data no security-date appears twice, so no value changes.</li>
 </ul>
 <p>Next, we show a strong alignment between the characteristics and factors produced by the SAS/R code with those from the new Python code.</p>
 </section>
