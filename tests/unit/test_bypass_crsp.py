@@ -21,7 +21,7 @@ import polars as pl
 import pytest
 
 from jkp.data.aux_functions import (
-    _date_where_clause,
+    _where_clause,
     add_rf_and_exchange_data_to_temporary_sf,
     combine_crsp_comp_sf,
     comp_exchanges,
@@ -305,14 +305,14 @@ def test_config_defaults_compustat_only() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_date_where_clause() -> None:
+def test_where_clause() -> None:
     s, e = date(2018, 1, 1), date(2026, 5, 31)
-    assert _date_where_clause(None, s, e) == ""
-    assert _date_where_clause("datadate", None, None) == ""
-    assert _date_where_clause("datadate", None, e) == "WHERE datadate <= '2026-05-31'"
-    assert _date_where_clause("datadate", s, None) == "WHERE datadate >= '2018-01-01'"
+    assert _where_clause(None, s, e) == ""
+    assert _where_clause("datadate", None, None) == ""
+    assert _where_clause("datadate", None, e) == "WHERE datadate <= '2026-05-31'"
+    assert _where_clause("datadate", s, None) == "WHERE datadate >= '2018-01-01'"
     assert (
-        _date_where_clause("datadate", s, e)
+        _where_clause("datadate", s, e)
         == "WHERE datadate >= '2018-01-01' AND datadate <= '2026-05-31'"
     )
 

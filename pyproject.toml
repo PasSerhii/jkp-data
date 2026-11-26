@@ -159,6 +159,10 @@ ignore_names = [
     "csv",              # OutputFormat enum member, selected by CLI string value
     "bo_false",         # reusable helper named in CLAUDE.md; currently only tests call it
     "get_output_format",  # public getter paired with configure_output_format
+    "fast_executemany",   # pyodbc cursor setting, read by the driver (dataupdate.py)
+    "reconcile_identifier_history",  # called by sql/xpressfeed_views/capture_sec_ids.py
+    "resolve_sic_history",  # with fill_missing_sic, called by scripts/validate_sic_history.py
+    "fill_missing_sic",
 ]
 
 [tool.pyright]

@@ -961,18 +961,6 @@ def get_columns_attached(conn, db_alias, lib, table):
     return [c[0] for c in cols]
 
 
-def _date_where(date_column: str | None, start_date: date | None, end_date: date | None) -> str:
-    """Build an inclusive ``WHERE date_column BETWEEN ...`` clause (empty if no date column)."""
-    if not date_column:
-        return ""
-    conds = []
-    if start_date is not None:
-        conds.append(f"{date_column} >= '{start_date}'")
-    if end_date is not None:
-        conds.append(f"{date_column} <= '{end_date}'")
-    return ("WHERE " + " AND ".join(conds)) if conds else ""
-
-
 def download_wrds_table_attached(
     duckdb_conn,
     db_alias,
@@ -1003,19 +991,6 @@ def download_wrds_table_attached(
         )
         TO '{filename}' (FORMAT PARQUET);
     """)
-
-
-def _date_where_clause(
-    date_column: str | None,
-    start_date: date | None = None,
-    end_date: date | None = None,
-) -> str:
-    """Build a WHERE clause filtering ``date_column`` to [start_date, end_date].
-
-    Either bound may be None. Returns an empty string when there is no date
-    column or no bounds to apply.
-    """
-    return _where_clause(date_column, start_date, end_date)
 
 
 def _where_clause(
