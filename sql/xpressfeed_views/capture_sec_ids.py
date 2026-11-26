@@ -21,7 +21,7 @@ from gen_views import load_env
 from psycopg import sql
 
 from jkp.data.identifier_history import HISTORY_SCHEMA, ITEMS, reconcile_identifier_history
-from jkp.data.wrds_connection import gen_wrds_connection_info
+from jkp.data.wrds_connection import gen_wrds_connection_info, wrds_password_env
 from jkp.data.wrds_credentials import get_wrds_credentials
 
 
@@ -32,8 +32,9 @@ def read_authoritative_history(env: dict[str, str]) -> pl.DataFrame:
     else:
         credentials = get_wrds_credentials()
         username, password = credentials.username, credentials.password
-    dsn = gen_wrds_connection_info(username, password)
-    with psycopg.connect(dsn, connect_timeout=30) as conn, conn.cursor() as cur:
+    # The password reaches libpq through PGPASSWORD, never the connection string.
+    dsn = gen_wrds_connection_info(username, connect_timeout=30)
+    with wrds_password_env(password), psycopg.connect(dsn) as conn, conn.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         cur.execute("SET LOCAL statement_timeout = '300s'")
         cur.execute(
